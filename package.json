@@ -1,0 +1,42 @@
+{
+  "name": "cursorpilot",
+  "version": "1.0.0",
+  "description": "CursorPilot: Chromium browser with an AI chat sidebar and visible AI cursor",
+  "main": "dist/main/index.js",
+  "scripts": {
+    "build": "tsc && node scripts/copy-assets.js",
+    "dev": "npm run build && electron .",
+    "package": "npm run build && electron-builder",
+    "mcp": "node dist/mcp/server.js"
+  },
+  "build": {
+    "appId": "com.cursorpilot.app",
+    "productName": "CursorPilot",
+    "afterPack": "scripts/embed-icon.js",
+    "files": [
+      "dist/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": "assets/icon.ico",
+      "signAndEditExecutable": false
+    },
+    "mac": {
+      "target": "dmg",
+      "icon": "assets/icon.png"
+    },
+    "linux": {
+      "target": "AppImage",
+      "icon": "assets/icon.png"
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8",
+    "rcedit": "^5.0.2",
+    "typescript": "^5.7.2"
+  }
+}

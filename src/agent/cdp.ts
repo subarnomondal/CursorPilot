@@ -1,0 +1,217 @@
+import { WebContents } from 'electron';
+import { CURSOR_OVERLAY_SCRIPT } from '../cursor/overlay';
+
+export interface ObservedElement {
+  id: number;
+  role: string;
+  name: string;
+  value?: string;
+  href?: string;
+  sensitive?: boolean;
+}
+
+export interface PageObservation {
+  title: string;
+  url: string;
+  pageText: string;
+  elements: ObservedElement[];
+  formattedList: string;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function ensureDebuggerAttached(wc: WebContents): void {
+  if (!wc.debugger.isAttached()) {
+    wc.debugger.attach('1.3');
+  }
+}
+
+async function evalInPage<T>(wc: WebContents, expression: string): Promise<T> {
+  ensureDebuggerAttached(wc);
+  const res = await wc.debugger.sendCommand('Runtime.evaluate', {
+    expression,
+    returnByValue: true,
+    awaitPromise: true,
+  });
+  if (res.exceptionDetails) {
+    throw new Error(res.exceptionDetails.text || 'Page evaluation failed');
+  }
+  return res.result?.value as T;
+}
+
+export async function injectCursor(wc: WebContents): Promise<void> {
+  try {
+    await evalInPage<void>(wc, CURSOR_OVERLAY_SCRIPT);
+  } catch {
+    // Ignore errors on restricted pages (e.g. chrome:// or about:blank during transition)
+  }
+}
+
+export async function observePage(wc: WebContents): Promise<PageObservation> {
+  const script = `(() => {
+    const MAX = 150;
+    const selector = [
+      'a[href]',
+      'button',
+      'input',
+      'select',
+      'textarea',
+      '[role="button"]',
+      '[role="link"]',
+      '[role="menuitem"]',
+      '[role="tab"]',
+      '[contenteditable="true"]'
+    ].join(',');
+
+    const nodes = Array.from(document.querySelectorAll(selector));
+    const elements = [];
+    let nextId = 1;
+
+    for (const el of nodes) {
+      if (elements.length >= MAX) break;
+      const rect = el.getBoundingClientRect();
+      const style = window.getComputedStyle(el);
+      if (
+        rect.width < 2 ||
+        rect.height < 2 ||
+        style.display === 'none' ||
+        style.visibility === 'hidden' ||
+        style.opacity === '0'
+      ) {
+        continue;
+      }
+
+      const id = nextId++;
+      el.setAttribute('data-cp-id', String(id));
+
+      const tag = el.tagName.toLowerCase();
+      const inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
+      const role = el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'input' ? ('input:' + inputType) : tag);
+
+      const rawName =
+        el.getAttribute('aria-label') ||
+        el.getAttribute('placeholder') ||
+        el.getAttribute('title') ||
+        el.innerText ||
+        el.getAttribute('value') ||
+        '';
+      const name = rawName.replace(/\\s+/g, ' ').trim().slice(0, 80);
+
+      const value = ('value' in el && typeof el.value === 'string' && inputType !== 'password')
+        ? el.value.slice(0, 60)
+        : '';
+      const href = tag === 'a' ? (el.getAttribute('href') || '').slice(0, 80) : '';
+
+      const formHasPassword = !!(el.closest('form') && el.closest('form').querySelector('input[type="password"]'));
+      const sensitiveText = /\\b(pay|checkout|purchase|buy now|place order|delete|remove account|close account|transfer)\\b/i;
+      const sensitive =
+        inputType === 'password' ||
+        (formHasPassword && (tag === 'button' || inputType === 'submit')) ||
+        sensitiveText.test(name);
+
+      elements.push({ id, role, name, value: value || undefined, href: href || undefined, sensitive });
+    }
+
+    const rawText = (document.body && document.body.innerText) ? document.body.innerText : '';
+    const pageText = rawText.replace(/\\s+/g, ' ').trim().slice(0, 1200);
+
+    return {
+      title: document.title || '',
+      url: window.location.href || '',
+      pageText,
+      elements
+    };
+  })()`;
+
+  const data = await evalInPage<{ title: string; url: string; pageText: string; elements: ObservedElement[] }>(wc, script);
+  const formattedList = data.elements
+    .map((el) => {
+      const extra = el.value ? ` (value="${el.value}")` : el.href ? ` (href="${el.href}")` : '';
+      return `[${el.id}] ${el.role} "${el.name}"${extra}`;
+    })
+    .join('\n');
+
+  return {
+    title: data.title,
+    url: data.url,
+    pageText: data.pageText || '',
+    elements: data.elements,
+    formattedList,
+  };
+}
+
+export async function getElementCenter(wc: WebContents, id: number): Promise<{ x: number; y: number } | null> {
+  const script = `(() => {
+    const el = document.querySelector('[data-cp-id="${id}"]');
+    if (!el) return null;
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    const rect = el.getBoundingClientRect();
+    return {
+      x: rect.left + rect.width / 2,
+      y: rect.top + rect.height / 2
+    };
+  })()`;
+  const pos = await evalInPage<{ x: number; y: number } | null>(wc, script);
+  if (pos) {
+    await sleep(60);
+  }
+  return pos;
+}
+
+export async function moveCursorAndClick(wc: WebContents, x: number, y: number): Promise<void> {
+  await injectCursor(wc);
+  await evalInPage<void>(wc, `window.__cursorPilot && window.__cursorPilot.moveTo(${x}, ${y});`);
+  await sleep(620);
+  await evalInPage<void>(wc, `window.__cursorPilot && window.__cursorPilot.clickRipple(${x}, ${y});`);
+
+  ensureDebuggerAttached(wc);
+  await wc.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+  await wc.debugger.sendCommand('Input.dispatchMouseEvent', {
+    type: 'mousePressed',
+    x,
+    y,
+    button: 'left',
+    clickCount: 1,
+  });
+  await wc.debugger.sendCommand('Input.dispatchMouseEvent', {
+    type: 'mouseReleased',
+    x,
+    y,
+    button: 'left',
+    clickCount: 1,
+  });
+}
+
+export async function typeText(wc: WebContents, text: string, submit: boolean): Promise<void> {
+  ensureDebuggerAttached(wc);
+  await wc.debugger.sendCommand('Input.insertText', { text });
+  if (submit) {
+    await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      key: 'Enter',
+      code: 'Enter',
+      windowsVirtualKeyCode: 13,
+      nativeVirtualKeyCode: 13,
+    });
+    await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: 'Enter',
+      code: 'Enter',
+      windowsVirtualKeyCode: 13,
+      nativeVirtualKeyCode: 13,
+    });
+  }
+}
+
+export async function navigateTo(wc: WebContents, url: string): Promise<void> {
+  ensureDebuggerAttached(wc);
+  const normalized = /^https?:\/\//i.test(url) ? url : `https://${url}`;
+  await wc.debugger.sendCommand('Page.navigate', { url: normalized });
+}
+
+export async function scrollPage(wc: WebContents, direction: 'up' | 'down'): Promise<void> {
+  const delta = direction === 'down' ? 500 : -500;
+  await evalInPage<void>(wc, `window.scrollBy({ top: ${delta}, behavior: 'smooth' });`);
+}

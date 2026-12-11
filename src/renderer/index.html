@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CursorPilot</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Pane: Browser Toolbar & Live WebContentsView -->
+    <div class="left-pane">
+      <header class="url-bar">
+        <div class="nav-group">
+          <button id="btn-back" class="btn-icon" title="Back" type="button">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg>
+          </button>
+          <button id="btn-forward" class="btn-icon" title="Forward" type="button">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+          </button>
+          <button id="btn-reload" class="btn-icon" title="Reload" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+          </button>
+        </div>
+
+        <div class="url-pill-wrap">
+          <svg class="url-lock-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <input id="url-input" type="text" placeholder="Enter URL (e.g. https://www.google.com)" />
+        </div>
+
+        <button id="btn-inspect" class="btn-ghost-border btn-sm" title="Open Chrome DevTools" type="button">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+          <span>Inspect DevTools</span>
+        </button>
+      </header>
+      <div id="tab-strip" class="tab-strip"></div>
+      <div class="browser-placeholder"></div>
+    </div>
+
+    <div id="pane-resizer" class="pane-resizer" title="Drag to resize chat (double-click to reset)"></div>
+
+    <!-- Right Pane: Stitch Obsidian Telemetry AI Copilot Sidebar -->
+    <aside class="chat-pane">
+      <header class="chat-header">
+        <div class="brand">
+          <span class="pulse-dot"></span>
+          <div class="brand-text">
+            <span class="brand-name">CursorPilot</span>
+            <span id="active-site" class="active-site"></span>
+          </div>
+        </div>
+        <div class="header-actions">
+          <button id="btn-clear" class="btn-ghost btn-xs" title="Clear chat messages" type="button">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg>
+            <span>Clear Chat</span>
+          </button>
+          <button id="btn-settings" class="btn-ghost btn-xs" type="button">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+            <span>Settings</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Stitch Segmented Tab Bar -->
+      <div class="sidebar-tabs">
+        <button id="tab-chat" class="tab-btn active" type="button">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span>Chat</span>
+        </button>
+        <button id="tab-errors" class="tab-btn" type="button">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+          <span>Errors</span>
+          <span id="error-badge" class="badge hidden">0</span>
+        </button>
+      </div>
+
+      <!-- Chat Panel -->
+      <div id="chat-panel" class="tab-panel">
+        <div id="chat-messages" class="chat-messages"></div>
+        <div id="step-log" class="step-log">Ready.</div>
+
+        <!-- Stitch Bottom Composer Card -->
+        <div class="composer-outer">
+          <form id="chat-form" class="composer-card">
+            <div class="url-field-wrap">
+              <input id="start-url-input" type="text" placeholder="Website link (https://example.com)" />
+              <button type="button" id="btn-use-current" class="btn-surface btn-xs" title="Use current browser URL">Current</button>
+            </div>
+
+            <label class="toggle-row" for="site-lock-toggle">
+              <span class="toggle-label">Stay on this website</span>
+              <span class="toggle-switch">
+                <input id="site-lock-toggle" type="checkbox" />
+                <span class="toggle-slider"></span>
+              </span>
+            </label>
+
+            <div id="slash-menu" class="slash-menu hidden"></div>
+            <textarea id="goal-input" rows="2" placeholder="Tell CursorPilot what to do... (Type / for commands)"></textarea>
+            <div class="safety-notice">Only test websites you own or have permission to test.</div>
+
+            <div class="chat-actions">
+              <div class="action-group">
+                <button type="button" id="btn-test-site" class="btn-pill" title="Crawl and test this website">Test Site</button>
+                <button type="button" id="btn-extreme-test" class="btn-pill" title="Run full QA + defensive security audit">Security Audit</button>
+              </div>
+              <div class="action-group">
+                <button type="button" id="btn-stop" class="btn-danger btn-sm" disabled>Stop</button>
+                <button type="submit" id="btn-send" class="btn-primary btn-sm">Run</button>
+              </div>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <!-- Errors Panel -->
+      <div id="errors-panel" class="tab-panel hidden">
+        <div class="errors-toolbar">
+          <input id="log-search" type="text" placeholder="Search logs..." />
+          <select id="log-severity-filter">
+            <option value="all">All Severities</option>
+            <option value="error">Errors</option>
+            <option value="warning">Warnings</option>
+            <option value="info">Info</option>
+          </select>
+        </div>
+        <div class="errors-actions">
+          <button id="btn-logs-clear" class="btn-danger btn-xs" title="Clear all error logs" type="button">Clear Logs</button>
+          <button id="btn-logs-copy" class="btn-surface btn-xs" type="button">Copy</button>
+          <button id="btn-logs-json" class="btn-surface btn-xs" type="button">JSON</button>
+          <button id="btn-logs-md" class="btn-surface btn-xs" type="button">MD</button>
+          <button id="btn-logs-html" class="btn-surface btn-xs" type="button">HTML</button>
+        </div>
+        <div id="errors-list" class="errors-list"></div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Settings / Onboarding Modal -->
+  <div id="settings-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="settings-head">
+        <h2 id="settings-title">Settings</h2>
+        <div class="settings-tabs">
+          <button id="stab-general" type="button" class="stab-btn active">General</button>
+          <button id="stab-keys" type="button" class="stab-btn">API Keys</button>
+        </div>
+      </div>
+
+      <p id="onboarding-hint" class="hint hidden">
+        Welcome to CursorPilot! Add an API key in the API Keys tab and choose your Active Provider. Keys are encrypted locally with OS safeStorage.
+      </p>
+
+      <div id="spage-general" class="settings-page">
+        <label>
+          Active AI Provider
+          <select id="input-provider">
+            <option value="openrouter">OpenRouter (openrouter.ai)</option>
+            <option value="groq">Groq (console.groq.com/keys)</option>
+            <option value="nvidia">NVIDIA NIM (build.nvidia.com)</option>
+            <option value="gemini">Google Gemini (aistudio.google.com)</option>
+            <option value="cerebras">Cerebras (cloud.cerebras.ai)</option>
+            <option value="mistral">Mistral (console.mistral.ai)</option>
+            <option value="local">Local LLM (Ollama / LM Studio)</option>
+          </select>
+        </label>
+        <label id="local-url-label" class="hidden">
+          Local Endpoint URL (OpenAI-compatible)
+          <input id="input-local-url" type="text" placeholder="http://localhost:11434/v1/chat/completions" />
+        </label>
+        <label>
+          Model ID
+          <input id="input-model-id" type="text" list="model-presets" placeholder="google/gemma-4-31b-it:free" />
+          <datalist id="model-presets">
+            <option value="google/gemma-4-31b-it:free">OpenRouter: Gemma 4 31B (Free)</option>
+            <option value="google/gemma-4-26b-a4b-it:free">OpenRouter: Gemma 4 26B (Free)</option>
+            <option value="nvidia/nemotron-3.5-lightning:free">OpenRouter: Nemotron 3.5 Lightning (Free)</option>
+            <option value="llama-3.3-70b-versatile">Groq: Llama 3.3 70B Versatile (Free)</option>
+            <option value="llama-3.1-8b-instant">Groq: Llama 3.1 8B Instant (Free)</option>
+            <option value="meta/llama-3.3-70b-instruct">NVIDIA: Llama 3.3 70B Instruct (Free)</option>
+            <option value="gemini-2.0-flash">Google Gemini: 2.0 Flash (Free)</option>
+            <option value="llama-3.3-70b">Cerebras: Llama 3.3 70B (Free)</option>
+            <option value="mistral-small-latest">Mistral: Small Latest (Free)</option>
+          </datalist>
+        </label>
+        <label>
+          Max Steps
+          <input id="input-max-steps" type="number" min="1" max="100" value="20" />
+        </label>
+      </div>
+
+      <div id="spage-keys" class="settings-page hidden">
+        <div class="provider-pills" id="provider-pills">
+          <button type="button" class="btn-pill active" data-provider="openrouter">OpenRouter</button>
+          <button type="button" class="btn-pill" data-provider="groq">Groq</button>
+          <button type="button" class="btn-pill" data-provider="nvidia">NVIDIA</button>
+          <button type="button" class="btn-pill" data-provider="gemini">Gemini</button>
+          <button type="button" class="btn-pill" data-provider="cerebras">Cerebras</button>
+          <button type="button" class="btn-pill" data-provider="mistral">Mistral</button>
+        </div>
+        <div class="provider-card">
+          <div class="provider-card-head">
+            <span id="key-editor-title">OpenRouter Keys</span>
+            <a id="key-editor-link" href="https://openrouter.ai/keys" target="_blank" rel="noopener noreferrer" class="provider-link">Get Key ↗</a>
+          </div>
+          <div id="key-rows" class="key-rows"></div>
+          <button type="button" id="btn-add-key" class="btn-surface btn-xs">+ Add Key</button>
+        </div>
+      </div>
+
+      <div class="modal-actions">
+        <button id="btn-cancel-settings" type="button" class="btn-surface btn-sm">Cancel</button>
+        <button id="btn-save-settings" type="button" class="btn-primary btn-sm">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Sensitive Action Confirmation Modal -->
+  <div id="confirm-modal" class="modal hidden">
+    <div class="modal-card">
+      <h2>Confirm Sensitive Action</h2>
+      <p id="confirm-text"></p>
+      <div class="modal-actions">
+        <button id="btn-confirm-deny" type="button" class="btn-surface btn-sm">Deny</button>
+        <button id="btn-confirm-allow" type="button" class="btn-danger btn-sm">Allow</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Task Complete (Done) Prompt Modal -->
+  <div id="done-modal" class="modal hidden">
+    <div class="modal-card">
+      <h2>Task Complete</h2>
+      <div id="done-summary" class="done-summary"></div>
+      <div class="modal-actions">
+        <button id="btn-done-copy" type="button" class="btn-surface btn-sm">Copy</button>
+        <button id="btn-done-ok" type="button" class="btn-primary btn-sm">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

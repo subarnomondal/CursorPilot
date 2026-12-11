@@ -1,0 +1,629 @@
+import { WebContents } from 'electron';
+import { AppSettings, ProviderId } from '../main/settings';
+import {
+  getElementCenter,
+  moveCursorAndClick,
+  navigateTo,
+  observePage,
+  scrollPage,
+  typeText,
+} from './cdp';
+import { ErrorLogger } from './errorLogger';
+import {
+  checkAccessibility,
+  checkForms,
+  checkImages,
+  checkLinks,
+  checkPerformance,
+  checkResponsive,
+} from './testingTools';
+import {
+  checkAuthPosture,
+  checkCookies,
+  checkDomSecurity,
+  checkExposedPaths,
+  checkSecurityHeaders,
+  inspectDevTools,
+} from './securityTools';
+
+export type AgentAction =
+  | { action: 'goto'; url: string }
+  | { action: 'new_tab'; url: string }
+  | { action: 'switch_tab'; index: number }
+  | { action: 'close_tab'; index?: number }
+  | { action: 'click'; id: number }
+  | { action: 'type'; id: number; text: string; submit: boolean }
+  | { action: 'scroll'; direction: 'up' | 'down' }
+  | { action: 'wait' }
+  | { action: 'done'; answer: string }
+  | { action: 'get_errors' }
+  | { action: 'check_links' }
+  | { action: 'check_images' }
+  | { action: 'check_forms' }
+  | { action: 'check_performance' }
+  | { action: 'check_accessibility' }
+  | { action: 'check_responsive'; widths?: number[] }
+  | { action: 'check_security_headers' }
+  | { action: 'check_cookies' }
+  | { action: 'check_auth' }
+  | { action: 'inspect_devtools' }
+  | { action: 'check_dom_security' }
+  | { action: 'check_exposed_paths' }
+  | { action: 'report'; summary: string };
+
+export interface AgentCallbacks {
+  onStep: (text: string) => void;
+  onDone: (answer: string) => void;
+  onError: (message: string) => void;
+  confirmSensitive: (description: string) => Promise<boolean>;
+  onNewTab?: (url: string) => Promise<void>;
+  onSwitchTab?: (index: number) => void;
+  onCloseTab?: (index?: number) => void;
+}
+
+const SYSTEM_PROMPT = `You are CursorPilot, an autonomous web browsing agent.
+You will receive the user's goal, recent step history, and a numbered list of interactive elements on the current page: [id] role "name" (value/href).
+Reply ONLY with a single valid JSON object (no markdown, no explanation) matching one of:
+{"action":"goto","url":"https://..."}
+{"action":"new_tab","url":"https://..."}
+{"action":"switch_tab","index":1}
+{"action":"close_tab","index":2}
+{"action":"click","id":N}
+{"action":"type","id":N,"text":"...","submit":true}
+{"action":"scroll","direction":"down"}
+{"action":"wait"}
+{"action":"done","answer":"..."}
+{"action":"get_errors"}
+{"action":"check_links"}
+{"action":"check_images"}
+{"action":"check_forms"}
+{"action":"check_performance"}
+{"action":"check_accessibility"}
+{"action":"check_responsive","widths":[375,768,1280]}
+{"action":"check_security_headers"}
+{"action":"check_cookies"}
+{"action":"check_auth"}
+{"action":"inspect_devtools"}
+{"action":"check_dom_security"}
+{"action":"check_exposed_paths"}
+{"action":"report","summary":"..."}
+
+Rules:
+- Use "goto" to open a URL when needed.
+- Use "click" or "type" with an exact [id] from the element list.
+- Use "scroll" ("down" or "up") if the target element is not visible.
+- Use "done" as soon as the user's goal is achieved and summarize the answer clearly.`;
+
+export function parseAndValidateAction(raw: string): AgentAction {
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '')
+    .trim();
+
+  const match = cleaned.match(/\{[\s\S]*\}/);
+  if (!match) {
+    throw new Error('Response did not contain a JSON object.');
+  }
+
+  const obj = JSON.parse(match[0]) as Record<string, unknown>;
+  const action = obj.action;
+
+  switch (action) {
+    case 'goto':
+      if (typeof obj.url !== 'string' || !obj.url.trim()) {
+        throw new Error('"goto" requires a non-empty string "url".');
+      }
+      return { action: 'goto', url: obj.url.trim() };
+    case 'new_tab':
+      if (typeof obj.url !== 'string' || !obj.url.trim()) {
+        throw new Error('"new_tab" requires a non-empty string "url".');
+      }
+      return { action: 'new_tab', url: obj.url.trim() };
+    case 'switch_tab':
+      if (typeof obj.index !== 'number' || !Number.isInteger(obj.index)) {
+        throw new Error('"switch_tab" requires integer "index".');
+      }
+      return { action: 'switch_tab', index: obj.index };
+    case 'close_tab':
+      return { action: 'close_tab', index: typeof obj.index === 'number' ? obj.index : undefined };
+    case 'click':
+      if (typeof obj.id !== 'number' || !Number.isInteger(obj.id)) {
+        throw new Error('"click" requires an integer "id".');
+      }
+      return { action: 'click', id: obj.id };
+    case 'type':
+      if (typeof obj.id !== 'number' || !Number.isInteger(obj.id) || typeof obj.text !== 'string') {
+        throw new Error('"type" requires integer "id" and string "text".');
+      }
+      return { action: 'type', id: obj.id, text: obj.text, submit: Boolean(obj.submit) };
+    case 'scroll':
+      if (obj.direction !== 'up' && obj.direction !== 'down') {
+        throw new Error('"scroll" requires "direction" to be "up" or "down".');
+      }
+      return { action: 'scroll', direction: obj.direction };
+    case 'wait':
+      return { action: 'wait' };
+    case 'done':
+      if (typeof obj.answer !== 'string') {
+        throw new Error('"done" requires string "answer".');
+      }
+      return { action: 'done', answer: obj.answer };
+    case 'get_errors':
+    case 'check_links':
+    case 'check_images':
+    case 'check_forms':
+    case 'check_performance':
+    case 'check_accessibility':
+    case 'check_security_headers':
+    case 'check_cookies':
+    case 'check_auth':
+    case 'inspect_devtools':
+    case 'check_dom_security':
+    case 'check_exposed_paths':
+      return { action };
+    case 'check_responsive':
+      return {
+        action: 'check_responsive',
+        widths: Array.isArray(obj.widths) ? obj.widths.filter((w): w is number => typeof w === 'number') : undefined,
+      };
+    case 'report':
+      if (typeof obj.summary !== 'string') {
+        throw new Error('"report" requires string "summary".');
+      }
+      return { action: 'report', summary: obj.summary };
+    default:
+      throw new Error(`Unknown action "${String(action)}".`);
+  }
+}
+
+const PROVIDER_ENDPOINTS: Record<ProviderId, string> = {
+  openrouter: 'https://openrouter.ai/api/v1/chat/completions',
+  groq: 'https://api.groq.com/openai/v1/chat/completions',
+  nvidia: 'https://integrate.api.nvidia.com/v1/chat/completions',
+  gemini: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+  cerebras: 'https://api.cerebras.ai/v1/chat/completions',
+  mistral: 'https://api.mistral.ai/v1/chat/completions',
+  local: 'http://localhost:11434/v1/chat/completions',
+};
+
+const FALLBACK_MODELS_BY_PROVIDER: Record<ProviderId, string[]> = {
+  openrouter: [
+    'google/gemma-4-31b-it:free',
+    'google/gemma-4-26b-a4b-it:free',
+    'nvidia/nemotron-3.5-lightning:free',
+    'nvidia/nemotron-3-ultra-550b-a55b:free',
+    'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
+  ],
+  groq: ['llama-3.1-8b-instant', 'meta-llama/llama-4-scout-17b-16e-instruct', 'qwen/qwen3-32b'],
+  nvidia: ['meta/llama-3.3-70b-instruct', 'meta/llama-3.1-8b-instruct'],
+  gemini: ['gemini-2.0-flash', 'gemini-1.5-flash'],
+  cerebras: ['llama-3.3-70b', 'llama3.1-8b'],
+  mistral: ['mistral-small-latest', 'open-mistral-nemo'],
+  local: [],
+};
+
+async function callLLM(
+  settings: AppSettings,
+  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
+  signal: AbortSignal,
+  onFallback?: (msg: string) => void
+): Promise<string> {
+  const isLocal = settings.provider === 'local';
+  const keys = isLocal
+    ? ['local']
+    : settings.apiKeys?.length
+      ? settings.apiKeys
+      : settings.apiKey
+        ? [settings.apiKey]
+        : [];
+  if (keys.length === 0) {
+    throw new Error('No API key configured. Please add at least one key in Settings.');
+  }
+
+  const endpoint = isLocal
+    ? settings.localEndpoint || PROVIDER_ENDPOINTS.local
+    : PROVIDER_ENDPOINTS[settings.provider] || PROVIDER_ENDPOINTS.openrouter;
+  const fallbacks = FALLBACK_MODELS_BY_PROVIDER[settings.provider] || [];
+  const models = [settings.modelId, ...fallbacks.filter((m) => m !== settings.modelId)];
+
+  let lastError: Error | null = null;
+
+  for (let kIdx = 0; kIdx < keys.length; kIdx++) {
+    const apiKey = keys[kIdx];
+    for (let mIdx = 0; mIdx < models.length; mIdx++) {
+      const model = models[mIdx];
+      const timeoutController = new AbortController();
+      const timeout = setTimeout(() => timeoutController.abort(), 30000);
+      const combinedSignal = AbortSignal.any([signal, timeoutController.signal]);
+
+      try {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        };
+        if (settings.provider === 'openrouter') {
+          headers['HTTP-Referer'] = 'https://cursorpilot.local';
+          headers['X-Title'] = 'CursorPilot';
+        }
+
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ model, messages, temperature: 0.1 }),
+          signal: combinedSignal,
+        });
+
+        if (!res.ok) {
+          if (res.status === 401) {
+            if (kIdx < keys.length - 1) {
+              onFallback?.(`Key #${kIdx + 1} unauthorized (401), trying Key #${kIdx + 2}...`);
+              break;
+            }
+            throw new Error(`Invalid ${settings.provider} API key (401). Please check your key in Settings.`);
+          }
+          if (res.status === 429 || res.status === 404) {
+            if (mIdx < models.length - 1) {
+              onFallback?.(`Model ${model} returned ${res.status}, switching to ${models[mIdx + 1]}...`);
+              if (res.status === 429) await sleep(1200);
+              continue;
+            }
+            if (kIdx < keys.length - 1) {
+              onFallback?.(`Key #${kIdx + 1} hit ${res.status}, rotating to Key #${kIdx + 2}...`);
+              await sleep(800);
+              break;
+            }
+            if (res.status === 429) {
+              throw new Error(`Rate limit reached (429) on ${settings.provider}. Wait a moment or add another API key in Settings.`);
+            }
+          }
+          const errText = await res.text().catch(() => '');
+          throw new Error(`${settings.provider} error (${res.status}): ${errText.slice(0, 160) || res.statusText}`);
+        }
+
+        const data = (await res.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        const content = data.choices?.[0]?.message?.content;
+        if (!content) {
+          throw new Error(`${settings.provider} returned an empty response.`);
+        }
+        return content;
+      } catch (err) {
+        if (timeoutController.signal.aborted && !signal.aborted) {
+          lastError = new Error(`${settings.provider} request timed out after 30s.`);
+          continue;
+        }
+        throw err;
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+  }
+
+  throw lastError || new Error('All API keys and fallback models failed.');
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export interface AgentRunOptions {
+  goal: string;
+  startUrl?: string;
+  siteLock?: boolean;
+}
+
+export async function chatDirect(
+  prompt: string,
+  settings: AppSettings,
+  recentLogs: Array<{ severity: string; type: string; siteUrl: string; message: string; details?: string }> = []
+): Promise<string> {
+  const controller = new AbortController();
+  const logContext = recentLogs.length
+    ? `\n\nRecent Browser Error/Network Logs:\n${recentLogs
+        .slice(-15)
+        .map((l) => `- [${l.severity.toUpperCase()}] ${l.type} (${l.siteUrl}): ${l.message}${l.details ? ` | ${l.details.slice(0, 120)}` : ''}`)
+        .join('\n')}`
+    : '';
+
+  return callLLM(
+    settings,
+    [
+      {
+        role: 'system',
+        content:
+          'You are CursorPilot, a helpful AI assistant and web/security debugger. Answer clearly and concisely. Use the provided browser error logs when relevant.',
+      },
+      { role: 'user', content: prompt + logContext },
+    ],
+    controller.signal
+  );
+}
+
+export class AgentRunner {
+  private abortController: AbortController | null = null;
+  private sessionMemory: string[] = [];
+
+  stop(): void {
+    this.abortController?.abort();
+  }
+
+  private remember(goal: string, outcome: string): void {
+    this.sessionMemory.push(`Goal: ${goal.slice(0, 120)} -> Result: ${outcome.slice(0, 200)}`);
+    if (this.sessionMemory.length > 5) {
+      this.sessionMemory.shift();
+    }
+  }
+
+  async run(
+    options: AgentRunOptions,
+    getWc: WebContents | (() => WebContents),
+    settings: AppSettings,
+    callbacks: AgentCallbacks,
+    errorLogger?: ErrorLogger
+  ): Promise<void> {
+    const resolveWc = () => (typeof getWc === 'function' ? getWc() : getWc);
+    const { goal, startUrl, siteLock } = options;
+    const allowedDomain = siteLock && startUrl ? new URL(startUrl).hostname.toLowerCase() : undefined;
+
+    this.abortController = new AbortController();
+    const { signal } = this.abortController;
+    const history: string[] = [];
+
+    const systemPrompt = [
+      SYSTEM_PROMPT,
+      startUrl ? `Starting URL: ${startUrl}` : '',
+      allowedDomain ? `SITE LOCK ENABLED: You MUST stay on ${allowedDomain} (and its subdomains). Do NOT navigate to any other domain.` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    try {
+      for (let step = 1; step <= settings.maxSteps; step++) {
+        errorLogger?.setCurrentStep(step);
+        if (signal.aborted) {
+          callbacks.onStep('Stopped by user.');
+          return;
+        }
+
+        const wc = resolveWc();
+        // 1. OBSERVE
+        const obs = await observePage(wc);
+        const userPrompt = [
+          `Goal: ${goal}`,
+          `Current Page: "${obs.title}" (${obs.url})`,
+          obs.pageText ? `Visible Page Text:\n${obs.pageText}` : '',
+          this.sessionMemory.length ? `Previous Tasks in Session:\n${this.sessionMemory.join('\n')}` : '',
+          history.length ? `Recent Steps:\n${history.slice(-6).join('\n')}` : 'Recent Steps: (none)',
+          `Interactive Elements (${obs.elements.length}):\n${obs.formattedList || '(none)'}`,
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+
+        // 2. DECIDE (with 1 retry on invalid JSON)
+        const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ];
+
+        let raw = await callLLM(settings, messages, signal, callbacks.onStep);
+        let action: AgentAction;
+        try {
+          action = parseAndValidateAction(raw);
+        } catch (parseErr) {
+          messages.push({ role: 'assistant', content: raw });
+          messages.push({
+            role: 'user',
+            content: `Invalid JSON: ${(parseErr as Error).message}. Reply ONLY with a valid JSON action object.`,
+          });
+          raw = await callLLM(settings, messages, signal, callbacks.onStep);
+          action = parseAndValidateAction(raw);
+        }
+
+        if (signal.aborted) return;
+
+        // 3. ACT
+        if (action.action === 'done') {
+          this.remember(goal, action.answer);
+          callbacks.onDone(action.answer);
+          return;
+        }
+        if (action.action === 'report') {
+          this.remember(goal, action.summary);
+          callbacks.onDone(action.summary);
+          return;
+        }
+
+        if (action.action === 'get_errors' && errorLogger) {
+          const recent = errorLogger.getRecentForUrl(obs.url, 15);
+          const summary = recent.length
+            ? recent.map((e) => `[${e.severity}] ${e.type}: ${e.message}`).join('\n').slice(0, 3000)
+            : 'No errors recorded for this page.';
+          callbacks.onStep(`Step ${step}: Checked page errors (${recent.length} found).`);
+          history.push(`get_errors -> ${summary}`);
+          continue;
+        }
+        if (action.action === 'check_links' && errorLogger) {
+          callbacks.onStep(`Step ${step}: Checking links...`);
+          const res = await checkLinks(wc, errorLogger);
+          history.push(`check_links -> ${res.slice(0, 3000)}`);
+          continue;
+        }
+        if (action.action === 'check_images' && errorLogger) {
+          callbacks.onStep(`Step ${step}: Checking images...`);
+          const res = await checkImages(wc, errorLogger);
+          history.push(`check_images -> ${res.slice(0, 3000)}`);
+          continue;
+        }
+        if (action.action === 'check_forms' && errorLogger) {
+          callbacks.onStep(`Step ${step}: Checking forms...`);
+          const res = await checkForms(wc, errorLogger, callbacks.confirmSensitive);
+          history.push(`check_forms -> ${res.slice(0, 3000)}`);
+          continue;
+        }
+        if (action.action === 'check_performance' && errorLogger) {
+          callbacks.onStep(`Step ${step}: Checking performance...`);
+          const res = await checkPerformance(wc, errorLogger);
+          history.push(`check_performance -> ${res.slice(0, 3000)}`);
+          continue;
+        }
+        if (action.action === 'check_accessibility' && errorLogger) {
+          callbacks.onStep(`Step ${step}: Checking accessibility...`);
+          const res = await checkAccessibility(wc, errorLogger);
+          history.push(`check_accessibility -> ${res.slice(0, 3000)}`);
+          continue;
+        }
+        if (action.action === 'check_responsive' && errorLogger) {
+          callbacks.onStep(`Step ${step}: Checking responsive layout...`);
+          const res = await checkResponsive(wc, errorLogger, action.widths);
+          history.push(`check_responsive -> ${res.slice(0, 3000)}`);
+          continue;
+        }
+        if (action.action === 'check_security_headers' && errorLogger) {
+          callbacks.onStep(`Step ${step}: Checking security headers & CORS...`);
+          const res = await checkSecurityHeaders(wc, errorLogger);
+          history.push(`check_security_headers -> ${res.slice(0, 3000)}`);
+          continue;
+        }
+        if (action.action === 'check_cookies' && errorLogger) {
+          callbacks.onStep(`Step ${step}: Checking cookie security flags...`);
+          const res = await checkCookies(wc, errorLogger);
+          history.push(`check_cookies -> ${res.slice(0, 3000)}`);
+          continue;
+        }
+        if (action.action === 'check_auth' && errorLogger) {
+          callbacks.onStep(`Step ${step}: Auditing auth posture...`);
+          const res = await checkAuthPosture(wc, errorLogger);
+          history.push(`check_auth -> ${res.slice(0, 3000)}`);
+          continue;
+        }
+        if (action.action === 'inspect_devtools') {
+          callbacks.onStep(`Step ${step}: Inspecting DevTools storage & DOM...`);
+          const res = await inspectDevTools(wc);
+          history.push(`inspect_devtools -> ${res.slice(0, 3000)}`);
+          continue;
+        }
+        if (action.action === 'check_dom_security' && errorLogger) {
+          callbacks.onStep(`Step ${step}: Checking DOM security...`);
+          const res = await checkDomSecurity(wc, errorLogger);
+          history.push(`check_dom_security -> ${res.slice(0, 3000)}`);
+          continue;
+        }
+        if (action.action === 'check_exposed_paths' && errorLogger) {
+          callbacks.onStep(`Step ${step}: Checking exposed config paths...`);
+          const res = await checkExposedPaths(wc, errorLogger);
+          history.push(`check_exposed_paths -> ${res.slice(0, 3000)}`);
+          continue;
+        }
+
+        if (action.action === 'new_tab') {
+          callbacks.onStep(`Step ${step}: Opening new tab ${action.url}...`);
+          history.push(`new_tab ${action.url}`);
+          await callbacks.onNewTab?.(action.url);
+          continue;
+        }
+        if (action.action === 'switch_tab') {
+          callbacks.onStep(`Step ${step}: Switching to tab #${action.index}...`);
+          history.push(`switch_tab ${action.index}`);
+          callbacks.onSwitchTab?.(action.index);
+          await sleep(400);
+          continue;
+        }
+        if (action.action === 'close_tab') {
+          callbacks.onStep(`Step ${step}: Closing tab...`);
+          history.push(`close_tab`);
+          callbacks.onCloseTab?.(action.index);
+          await sleep(300);
+          continue;
+        }
+
+        if (action.action === 'goto') {
+          if (allowedDomain) {
+            const normalized = /^https?:\/\//i.test(action.url) ? action.url : `https://${action.url}`;
+            let targetHost = '';
+            try {
+              targetHost = new URL(normalized).hostname.toLowerCase();
+            } catch {
+              targetHost = '';
+            }
+            if (!targetHost || (targetHost !== allowedDomain && !targetHost.endsWith('.' + allowedDomain))) {
+              const msg = `Blocked navigation to ${action.url} (Site Lock: stay on ${allowedDomain}).`;
+              callbacks.onStep(`Step ${step}: ${msg}`);
+              history.push(msg);
+              continue;
+            }
+          }
+          callbacks.onStep(`Step ${step}: Navigating to ${action.url}...`);
+          history.push(`goto ${action.url}`);
+          await navigateTo(wc, action.url);
+          await sleep(1500);
+          continue;
+        }
+
+        if (action.action === 'scroll') {
+          callbacks.onStep(`Step ${step}: Scrolling ${action.direction}...`);
+          history.push(`scroll ${action.direction}`);
+          await scrollPage(wc, action.direction);
+          await sleep(600);
+          continue;
+        }
+
+        if (action.action === 'wait') {
+          callbacks.onStep(`Step ${step}: Waiting for page...`);
+          history.push('wait');
+          await sleep(1500);
+          continue;
+        }
+
+        if (action.action !== 'click' && action.action !== 'type') {
+          continue;
+        }
+
+        // click or type
+        const targetEl = obs.elements.find((e) => e.id === action.id);
+        const label = targetEl ? `[${targetEl.id}] ${targetEl.name || targetEl.role}` : `[${action.id}]`;
+
+        if (targetEl?.sensitive) {
+          const ok = await callbacks.confirmSensitive(
+            `The AI wants to ${action.action} on sensitive element ${label}. Allow?`
+          );
+          if (!ok) {
+            callbacks.onStep(`Step ${step}: Sensitive action cancelled by user.`);
+            return;
+          }
+        }
+
+        const pos = await getElementCenter(wc, action.id);
+        if (!pos) {
+          callbacks.onStep(`Step ${step}: Element [${action.id}] not found, retrying...`);
+          history.push(`failed to find [${action.id}]`);
+          continue;
+        }
+
+        if (action.action === 'click') {
+          callbacks.onStep(`Step ${step}: Clicking ${label}...`);
+          history.push(`click ${label}`);
+          await moveCursorAndClick(wc, pos.x, pos.y);
+          await sleep(800);
+        } else if (action.action === 'type') {
+          callbacks.onStep(`Step ${step}: Typing into ${label}...`);
+          history.push(`type "${action.text}" into ${label}`);
+          await moveCursorAndClick(wc, pos.x, pos.y);
+          await typeText(wc, action.text, action.submit);
+          await sleep(800);
+        }
+      }
+
+      callbacks.onError(`Reached max steps (${settings.maxSteps}) without completing the goal.`);
+    } catch (err) {
+      if (signal.aborted) {
+        callbacks.onStep('Stopped by user.');
+        return;
+      }
+      callbacks.onError((err as Error).message || 'Agent encountered an unexpected error.');
+    } finally {
+      errorLogger?.setCurrentStep(undefined);
+    }
+  }
+}

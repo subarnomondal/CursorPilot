@@ -1,0 +1,279 @@
+import { app, WebContents } from 'electron';
+import * as fs from 'fs';
+import * as path from 'path';
+
+export type LogSeverity = 'error' | 'warning' | 'info';
+
+export interface ErrorLogEntry {
+  id: string;
+  timestamp: string;
+  siteUrl: string;
+  type: string;
+  severity: LogSeverity;
+  message: string;
+  details?: string;
+  stepNumber?: number;
+}
+
+interface PendingRequest {
+  url: string;
+  method: string;
+  startTime: number;
+}
+
+export class ErrorLogger {
+  private logs: ErrorLogEntry[] = [];
+  private pendingRequests = new Map<string, PendingRequest>();
+  private currentStep: number | undefined;
+  private onNewEntry?: (entry: ErrorLogEntry) => void;
+  private attached = false;
+
+  constructor(onNewEntry?: (entry: ErrorLogEntry) => void) {
+    this.onNewEntry = onNewEntry;
+    this.loadTodayLogs();
+  }
+
+  setCurrentStep(step?: number): void {
+    this.currentStep = step;
+  }
+
+  private getLogFilePath(): string {
+    const dateStr = new Date().toISOString().slice(0, 10);
+    return path.join(app.getPath('userData'), 'logs', `${dateStr}.jsonl`);
+  }
+
+  private loadTodayLogs(): void {
+    try {
+      const filePath = this.getLogFilePath();
+      if (!fs.existsSync(filePath)) return;
+      const lines = fs.readFileSync(filePath, 'utf-8').split('\n').filter(Boolean);
+      this.logs = lines.slice(-500).map((line) => JSON.parse(line) as ErrorLogEntry);
+    } catch {
+      this.logs = [];
+    }
+  }
+
+  addEntry(entry: Omit<ErrorLogEntry, 'id' | 'timestamp' | 'stepNumber'>): ErrorLogEntry {
+    const full: ErrorLogEntry = {
+      ...entry,
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: new Date().toISOString(),
+      stepNumber: this.currentStep,
+    };
+    this.logs.push(full);
+    if (this.logs.length > 1000) {
+      this.logs.shift();
+    }
+
+    try {
+      const filePath = this.getLogFilePath();
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.appendFileSync(filePath, JSON.stringify(full) + '\n', 'utf-8');
+    } catch {
+      // Ignore disk write errors
+    }
+
+    this.onNewEntry?.(full);
+    return full;
+  }
+
+  getLogs(): ErrorLogEntry[] {
+    return this.logs;
+  }
+
+  getRecentForUrl(siteUrl: string, limit = 20): ErrorLogEntry[] {
+    let host = '';
+    try {
+      host = new URL(siteUrl).hostname;
+    } catch {
+      host = siteUrl;
+    }
+    return this.logs
+      .filter((l) => l.siteUrl.includes(host))
+      .slice(-limit);
+  }
+
+  clearLogs(): void {
+    this.logs = [];
+    try {
+      const filePath = this.getLogFilePath();
+      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    } catch {
+      // Ignore
+    }
+  }
+
+  exportLogs(format: 'json' | 'markdown' | 'html'): string {
+    if (format === 'json') {
+      return JSON.stringify(this.logs, null, 2);
+    }
+    if (format === 'markdown') {
+      const lines = ['# CursorPilot Error & Test Report', `Generated: ${new Date().toISOString()}`, ''];
+      for (const l of this.logs) {
+        lines.push(`- **[${l.severity.toUpperCase()}]** \`${l.type}\` (${l.siteUrl}) — ${l.message}`);
+        if (l.details) lines.push(`  - Details: ${l.details.replace(/\n/g, ' ')}`);
+      }
+      return lines.join('\n');
+    }
+    const rows = this.logs
+      .map(
+        (l) =>
+          `<tr><td>${l.timestamp}</td><td>${l.severity}</td><td>${l.type}</td><td>${l.siteUrl}</td><td>${l.message}</td></tr>`
+      )
+      .join('\n');
+    return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>CursorPilot Report</title><style>body{font-family:system-ui;padding:20px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:6px 10px;text-align:left;font-size:13px}</style></head><body><h1>CursorPilot Report</h1><table><thead><tr><th>Time</th><th>Severity</th><th>Type</th><th>Site</th><th>Message</th></tr></thead><tbody>${rows}</tbody></table></body></html>`;
+  }
+
+  attach(wc: WebContents): void {
+    if (this.attached) return;
+    this.attached = true;
+
+    if (!wc.debugger.isAttached()) {
+      wc.debugger.attach('1.3');
+    }
+
+    void wc.debugger.sendCommand('Runtime.enable').catch(() => {});
+    void wc.debugger.sendCommand('Log.enable').catch(() => {});
+    void wc.debugger.sendCommand('Network.enable').catch(() => {});
+    void wc.debugger.sendCommand('Security.enable').catch(() => {});
+
+    wc.debugger.on('message', (_event, method, params) => {
+      const siteUrl = wc.getURL() || 'about:blank';
+
+      if (method === 'Runtime.consoleAPICalled') {
+        const type = params.type as string;
+        if (type === 'error' || type === 'warning') {
+          const text = (params.args as Array<{ value?: unknown; description?: string }>)
+            .map((a) => a.value ?? a.description ?? '')
+            .join(' ');
+          this.addEntry({
+            siteUrl,
+            type: `console.${type}`,
+            severity: type === 'error' ? 'error' : 'warning',
+            message: text || `Console ${type}`,
+          });
+        }
+      } else if (method === 'Runtime.exceptionThrown') {
+        const ex = params.exceptionDetails;
+        const msg = ex?.exception?.description || ex?.text || 'Uncaught JS exception';
+        const loc = ex?.url ? `${ex.url}:${ex.lineNumber}:${ex.columnNumber}` : '';
+        this.addEntry({
+          siteUrl,
+          type: 'js.exception',
+          severity: 'error',
+          message: msg.split('\n')[0],
+          details: [loc, msg].filter(Boolean).join('\n'),
+        });
+      } else if (method === 'Log.entryAdded') {
+        const entry = params.entry;
+        if (entry?.level === 'error' || entry?.level === 'warning') {
+          this.addEntry({
+            siteUrl,
+            type: `log.${entry.source || 'browser'}`,
+            severity: entry.level === 'error' ? 'error' : 'warning',
+            message: entry.text || 'Browser log entry',
+            details: entry.url ? `${entry.url}:${entry.lineNumber ?? 0}` : undefined,
+          });
+        }
+      } else if (method === 'Network.requestWillBeSent') {
+        this.pendingRequests.set(params.requestId, {
+          url: params.request?.url || '',
+          method: params.request?.method || 'GET',
+          startTime: Date.now(),
+        });
+      } else if (method === 'Network.responseReceived') {
+        const req = this.pendingRequests.get(params.requestId);
+        const status = params.response?.status as number;
+        const url = params.response?.url || req?.url || '';
+        const duration = req ? Date.now() - req.startTime : 0;
+
+        if (status >= 400) {
+          this.addEntry({
+            siteUrl,
+            type: 'network.http_error',
+            severity: status >= 500 ? 'error' : 'warning',
+            message: `HTTP ${status} on ${req?.method || 'GET'} ${url}`,
+            details: `Status: ${status}, Duration: ${duration}ms`,
+          });
+        } else if (duration > 3000) {
+          this.addEntry({
+            siteUrl,
+            type: 'network.slow',
+            severity: 'warning',
+            message: `Slow request (${(duration / 1000).toFixed(1)}s): ${url}`,
+          });
+        }
+      } else if (method === 'Network.loadingFinished') {
+        const req = this.pendingRequests.get(params.requestId);
+        this.pendingRequests.delete(params.requestId);
+        const bytes = params.encodedDataLength as number;
+        if (bytes > 2 * 1024 * 1024 && req) {
+          this.addEntry({
+            siteUrl,
+            type: 'network.large_resource',
+            severity: 'warning',
+            message: `Large resource (${(bytes / (1024 * 1024)).toFixed(2)} MB): ${req.url}`,
+          });
+        }
+      } else if (method === 'Network.loadingFailed') {
+        const req = this.pendingRequests.get(params.requestId);
+        this.pendingRequests.delete(params.requestId);
+        if (!params.canceled) {
+          this.addEntry({
+            siteUrl,
+            type: 'network.failed',
+            severity: 'error',
+            message: `Request failed (${params.errorText || 'error'}): ${req?.url || ''}`,
+            details: `Method: ${req?.method || 'GET'}, BlockedReason: ${params.blockedReason || 'none'}`,
+          });
+        }
+      } else if (method === 'Security.securityStateChanged') {
+        if (params.securityState === 'insecure') {
+          this.addEntry({
+            siteUrl,
+            type: 'security.insecure',
+            severity: 'warning',
+            message: `Insecure page / mixed content detected on ${siteUrl}`,
+          });
+        }
+      }
+    });
+
+    wc.on('did-fail-load', (_e, errorCode, errorDescription, validatedURL) => {
+      if (errorCode === -3) return; // Aborted
+      this.addEntry({
+        siteUrl: validatedURL || wc.getURL(),
+        type: 'page.load_failed',
+        severity: 'error',
+        message: `Page failed to load (${errorCode}): ${errorDescription}`,
+      });
+    });
+
+    wc.on('render-process-gone', (_e, details) => {
+      this.addEntry({
+        siteUrl: wc.getURL(),
+        type: 'page.crashed',
+        severity: 'error',
+        message: `Renderer process crashed: ${details.reason}`,
+      });
+    });
+
+    wc.on('unresponsive', () => {
+      this.addEntry({
+        siteUrl: wc.getURL(),
+        type: 'page.unresponsive',
+        severity: 'warning',
+        message: 'Page became unresponsive',
+      });
+    });
+
+    wc.on('certificate-error', (_e, url, error) => {
+      this.addEntry({
+        siteUrl: url,
+        type: 'security.certificate',
+        severity: 'error',
+        message: `Certificate error: ${error}`,
+      });
+    });
+  }
+}
