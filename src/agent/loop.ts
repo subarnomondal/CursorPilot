@@ -61,9 +61,8 @@ export interface AgentCallbacks {
   onCloseTab?: (index?: number) => void;
 }
 
-const SYSTEM_PROMPT = `You are CursorPilot, an autonomous web browsing agent.
-You will receive the user's goal, recent step history, and a numbered list of interactive elements on the current page: [id] role "name" (value/href).
-Reply ONLY with a single valid JSON object (no markdown, no explanation) matching one of:
+const BASE_SYSTEM_PROMPT = `You are CursorPilot, a fast web automation agent.
+Reply ONLY with one compact JSON object (no markdown, no prose):
 {"action":"goto","url":"https://..."}
 {"action":"new_tab","url":"https://..."}
 {"action":"switch_tab","index":1}
@@ -73,26 +72,15 @@ Reply ONLY with a single valid JSON object (no markdown, no explanation) matchin
 {"action":"scroll","direction":"down"}
 {"action":"wait"}
 {"action":"done","answer":"..."}
-{"action":"get_errors"}
-{"action":"check_links"}
-{"action":"check_images"}
-{"action":"check_forms"}
-{"action":"check_performance"}
-{"action":"check_accessibility"}
-{"action":"check_responsive","widths":[375,768,1280]}
-{"action":"check_security_headers"}
-{"action":"check_cookies"}
-{"action":"check_auth"}
-{"action":"inspect_devtools"}
-{"action":"check_dom_security"}
-{"action":"check_exposed_paths"}
-{"action":"report","summary":"..."}
 
 Rules:
-- Use "goto" to open a URL when needed.
-- Use "click" or "type" with an exact [id] from the element list.
-- Use "scroll" ("down" or "up") if the target element is not visible.
-- Use "done" as soon as the user's goal is achieved and summarize the answer clearly.`;
+- Never repeat completed steps. Never revisit Starting URL if already past it.
+- Use exact [id] from Interactive Elements. Scroll if target is missing.
+- Reply with "done" as soon as the goal is satisfied.`;
+
+const AUDIT_TOOLS_PROMPT = `
+Audit/Security actions (also valid JSON):
+{"action":"get_errors"} | {"action":"check_links"} | {"action":"check_images"} | {"action":"check_forms"} | {"action":"check_performance"} | {"action":"check_accessibility"} | {"action":"check_responsive","widths":[375,768,1280]} | {"action":"check_security_headers"} | {"action":"check_cookies"} | {"action":"check_auth"} | {"action":"inspect_devtools"} | {"action":"check_dom_security"} | {"action":"check_exposed_paths"} | {"action":"report","summary":"..."}`;
 
 export function parseAndValidateAction(raw: string): AgentAction {
   const cleaned = raw
@@ -203,6 +191,28 @@ const FALLBACK_MODELS_BY_PROVIDER: Record<ProviderId, string[]> = {
   local: [],
 };
 
+const DEAD_MODELS = new Set<string>();
+
+async function fetchLiveModels(endpoint: string, apiKey: string, signal: AbortSignal): Promise<string[]> {
+  try {
+    const modelsUrl = endpoint.replace(/\/chat\/completions\/?$/, '/models');
+    const res = await fetch(modelsUrl, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal,
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { data?: Array<{ id?: string }> };
+    const skipRe = /(whisper|tts|orpheus|guard|embed|moderation|audio|vision-preview|safeguard)/i;
+    const isOpenRouter = endpoint.includes('openrouter.ai');
+    return (data.data || [])
+      .filter((m) => m.id && !skipRe.test(m.id) && (!isOpenRouter || m.id.endsWith(':free')))
+      .map((m) => m.id as string)
+      .slice(0, 6);
+  } catch {
+    return [];
+  }
+}
+
 async function callLLM(
   settings: AppSettings,
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
@@ -225,12 +235,30 @@ async function callLLM(
     ? settings.localEndpoint || PROVIDER_ENDPOINTS.local
     : PROVIDER_ENDPOINTS[settings.provider] || PROVIDER_ENDPOINTS.openrouter;
   const fallbacks = FALLBACK_MODELS_BY_PROVIDER[settings.provider] || [];
-  const models = [settings.modelId, ...fallbacks.filter((m) => m !== settings.modelId)];
+  let models = [settings.modelId, ...fallbacks.filter((m) => m !== settings.modelId)].filter(
+    (m) => !DEAD_MODELS.has(`${settings.provider}:${m}`)
+  );
 
   let lastError: Error | null = null;
+  let sawRateLimit = false;
+
+  for (let round = 0; round < 2; round++) {
+    if (round > 0 && sawRateLimit) {
+      for (let sec = 12; sec > 0; sec--) {
+        if (signal.aborted) break;
+        onFallback?.(`Rate limit (429) — retrying in ${sec}s...`);
+        await sleep(1000);
+      }
+      sawRateLimit = false;
+    }
 
   for (let kIdx = 0; kIdx < keys.length; kIdx++) {
     const apiKey = keys[kIdx];
+    if (models.length === 0 && !isLocal) {
+      models = (await fetchLiveModels(endpoint, apiKey, signal)).filter(
+        (m) => !DEAD_MODELS.has(`${settings.provider}:${m}`)
+      );
+    }
     for (let mIdx = 0; mIdx < models.length; mIdx++) {
       const model = models[mIdx];
       const timeoutController = new AbortController();
@@ -262,11 +290,24 @@ async function callLLM(
             }
             throw new Error(`Invalid ${settings.provider} API key (401). Please check your key in Settings.`);
           }
-          if (res.status === 429 || res.status === 404) {
+          if (res.status === 429 || res.status === 404 || res.status === 400) {
+            lastError = new Error(`${settings.provider} error (${res.status}) on ${model}`);
+            if (res.status === 404 || res.status === 400) {
+              DEAD_MODELS.add(`${settings.provider}:${model}`);
+            }
             if (mIdx < models.length - 1) {
               onFallback?.(`Model ${model} returned ${res.status}, switching to ${models[mIdx + 1]}...`);
               if (res.status === 429) await sleep(1200);
               continue;
+            }
+            if (res.status === 404 || res.status === 400) {
+              const liveModels = await fetchLiveModels(endpoint, apiKey, combinedSignal);
+              const fresh = liveModels.filter((m) => !models.includes(m));
+              if (fresh.length > 0) {
+                onFallback?.(`Auto-discovered available model: ${fresh[0]}...`);
+                models.push(...fresh);
+                continue;
+              }
             }
             if (kIdx < keys.length - 1) {
               onFallback?.(`Key #${kIdx + 1} hit ${res.status}, rotating to Key #${kIdx + 2}...`);
@@ -274,6 +315,8 @@ async function callLLM(
               break;
             }
             if (res.status === 429) {
+              sawRateLimit = true;
+              if (round === 0) break;
               throw new Error(`Rate limit reached (429) on ${settings.provider}. Wait a moment or add another API key in Settings.`);
             }
           }
@@ -286,8 +329,13 @@ async function callLLM(
         };
         const content = data.choices?.[0]?.message?.content;
         if (!content) {
+          if (mIdx < models.length - 1) {
+            onFallback?.(`Model ${model} returned empty response, switching to ${models[mIdx + 1]}...`);
+            continue;
+          }
           throw new Error(`${settings.provider} returned an empty response.`);
         }
+        settings.modelId = model; // Cache working model for subsequent steps
         return content;
       } catch (err) {
         if (timeoutController.signal.aborted && !signal.aborted) {
@@ -300,6 +348,7 @@ async function callLLM(
       }
     }
   }
+  } // end cooldown round
 
   throw lastError || new Error('All API keys and fallback models failed.');
 }
@@ -371,16 +420,19 @@ export class AgentRunner {
     const { signal } = this.abortController;
     const history: string[] = [];
 
+    const isAuditGoal = /\b(test|audit|security|check_|errors|broken|accessibility|performance|responsive|cookie|header|report)\b/i.test(goal);
     const systemPrompt = [
-      SYSTEM_PROMPT,
+      BASE_SYSTEM_PROMPT,
+      isAuditGoal ? AUDIT_TOOLS_PROMPT : '',
       startUrl ? `Starting URL: ${startUrl}` : '',
-      allowedDomain ? `SITE LOCK ENABLED: You MUST stay on ${allowedDomain} (and its subdomains). Do NOT navigate to any other domain.` : '',
+      allowedDomain ? `SITE LOCK: Stay on ${allowedDomain} (and subdomains). Never navigate elsewhere.` : '',
     ]
       .filter(Boolean)
       .join('\n');
 
     try {
-      for (let step = 1; step <= settings.maxSteps; step++) {
+      let maxSteps = settings.maxSteps;
+      for (let step = 1; step <= maxSteps; step++) {
         errorLogger?.setCurrentStep(step);
         if (signal.aborted) {
           callbacks.onStep('Stopped by user.');
@@ -395,7 +447,9 @@ export class AgentRunner {
           `Current Page: "${obs.title}" (${obs.url})`,
           obs.pageText ? `Visible Page Text:\n${obs.pageText}` : '',
           this.sessionMemory.length ? `Previous Tasks in Session:\n${this.sessionMemory.join('\n')}` : '',
-          history.length ? `Recent Steps:\n${history.slice(-6).join('\n')}` : 'Recent Steps: (none)',
+          history.length
+            ? `Completed Steps (DO NOT repeat these):\n${history.slice(-8).join('\n')}`
+            : 'Completed Steps: (none)',
           `Interactive Elements (${obs.elements.length}):\n${obs.formattedList || '(none)'}`,
         ]
           .filter(Boolean)
@@ -613,9 +667,21 @@ export class AgentRunner {
           await typeText(wc, action.text, action.submit);
           await sleep(800);
         }
+        if (step === maxSteps) {
+          const more = await callbacks.confirmSensitive(
+            `Reached ${maxSteps} steps without finishing. Continue for 10 more steps?`
+          );
+          if (more) {
+            maxSteps += 10;
+            callbacks.onStep(`Continuing for 10 more steps (limit: ${maxSteps})...`);
+          } else {
+            callbacks.onDone(`Stopped at ${maxSteps} steps.`);
+            return;
+          }
+        }
       }
 
-      callbacks.onError(`Reached max steps (${settings.maxSteps}) without completing the goal.`);
+      callbacks.onDone(`Finished after ${maxSteps} steps.`);
     } catch (err) {
       if (signal.aborted) {
         callbacks.onStep('Stopped by user.');

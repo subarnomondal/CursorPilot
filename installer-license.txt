@@ -1,0 +1,23 @@
+CursorPilot v1.0.0
+Developer: RIVU
+GitHub: https://github.com/subarnomondal (Star & follow to support!)
+Copyright (c) 2026 RIVU
+
+============================================================
+WHAT CURSORPILOT CAN DO
+============================================================
+- Autonomous Chromium Browsing: Navigates, clicks, types, and scrolls using a visible AI cursor via Chrome DevTools Protocol (no screenshots).
+- Multi-Tab Background Playback: Keep media or dashboards open in one tab while the AI works in another.
+- 6 Cloud AI Providers + Local LLM: Supports OpenRouter, Groq, NVIDIA NIM, Google Gemini, Cerebras, Mistral, and Ollama/LM Studio with automatic key & model fallback.
+- Always-On Error Logger: Captures console errors, JS exceptions, 4xx/5xx network failures, and CSP violations with JSON/Markdown/HTML export.
+- QA & Defensive Security Audits: Checks broken links, images, forms, accessibility, performance, responsive layout, security headers, cookies, auth posture, and exposed paths.
+- Slash Commands & MCP Server: /chat, /error, /test, /security, /open, /tab, /inspect, /mcp, /clear, /help.
+
+============================================================
+DISCLAIMER & TERMS OF USE
+============================================================
+1. AUTHORIZED TESTING ONLY: Only use CursorPilot's QA and security audit tools on websites you own or have explicit permission to test. You are solely responsible for your use of this software.
+2. API KEYS & PRIVACY: Your API keys are encrypted locally on your device using OS safeStorage and are never shared with the developer.
+3. NO WARRANTY: This software is provided "AS IS", without warranty of any kind. In no event shall the developer (RIVU) be liable for any damages arising from its use.
+
+Click "I Agree" to continue installing CursorPilot.

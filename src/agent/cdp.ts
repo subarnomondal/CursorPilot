@@ -51,7 +51,7 @@ export async function injectCursor(wc: WebContents): Promise<void> {
 
 export async function observePage(wc: WebContents): Promise<PageObservation> {
   const script = `(() => {
-    const MAX = 150;
+    const MAX = 90;
     const selector = [
       'a[href]',
       'button',
@@ -76,6 +76,8 @@ export async function observePage(wc: WebContents): Promise<PageObservation> {
       if (
         rect.width < 2 ||
         rect.height < 2 ||
+        rect.bottom < -200 ||
+        rect.top > window.innerHeight + 900 ||
         style.display === 'none' ||
         style.visibility === 'hidden' ||
         style.opacity === '0'
@@ -97,12 +99,13 @@ export async function observePage(wc: WebContents): Promise<PageObservation> {
         el.innerText ||
         el.getAttribute('value') ||
         '';
-      const name = rawName.replace(/\\s+/g, ' ').trim().slice(0, 80);
+      const name = rawName.replace(/\\s+/g, ' ').trim().slice(0, 55);
 
       const value = ('value' in el && typeof el.value === 'string' && inputType !== 'password')
-        ? el.value.slice(0, 60)
+        ? el.value.slice(0, 40)
         : '';
-      const href = tag === 'a' ? (el.getAttribute('href') || '').slice(0, 80) : '';
+      const rawHref = tag === 'a' ? (el.getAttribute('href') || '') : '';
+      const href = rawHref && !rawHref.startsWith('javascript:') ? rawHref.slice(0, 45) : '';
 
       const formHasPassword = !!(el.closest('form') && el.closest('form').querySelector('input[type="password"]'));
       const sensitiveText = /\\b(pay|checkout|purchase|buy now|place order|delete|remove account|close account|transfer)\\b/i;
@@ -115,7 +118,7 @@ export async function observePage(wc: WebContents): Promise<PageObservation> {
     }
 
     const rawText = (document.body && document.body.innerText) ? document.body.innerText : '';
-    const pageText = rawText.replace(/\\s+/g, ' ').trim().slice(0, 1200);
+    const pageText = rawText.replace(/\\s+/g, ' ').trim().slice(0, 750);
 
     return {
       title: document.title || '',
@@ -128,7 +131,7 @@ export async function observePage(wc: WebContents): Promise<PageObservation> {
   const data = await evalInPage<{ title: string; url: string; pageText: string; elements: ObservedElement[] }>(wc, script);
   const formattedList = data.elements
     .map((el) => {
-      const extra = el.value ? ` (value="${el.value}")` : el.href ? ` (href="${el.href}")` : '';
+      const extra = el.value ? ` val="${el.value}"` : el.href && !el.name ? ` -> ${el.href}` : '';
       return `[${el.id}] ${el.role} "${el.name}"${extra}`;
     })
     .join('\n');

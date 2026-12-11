@@ -519,10 +519,32 @@ api.onAgentStep((text) => {
   stepLog.textContent = text;
   appendMessage('step', text);
 });
+function playDoneChime(): void {
+  try {
+    const ctx = new AudioContext();
+    const now = ctx.currentTime;
+    [523.25, 659.25].forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.12, now + i * 0.12);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.12 + 0.25);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + i * 0.12);
+      osc.stop(now + i * 0.12 + 0.26);
+    });
+  } catch {
+    // Ignore audio errors
+  }
+}
+
 api.onAgentDone((answer) => {
   stepLog.textContent = 'Done.';
   appendMessage('assistant', answer);
   setRunning(false);
+  playDoneChime();
 
   doneSummary.textContent = answer || 'Task completed.';
   doneModal.classList.remove('hidden');
