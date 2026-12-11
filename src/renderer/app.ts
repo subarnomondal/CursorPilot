@@ -724,7 +724,8 @@ chatForm.addEventListener('submit', async (e) => {
   } else {
     const urlMatch = rawGoal.match(/\b((?:https?:\/\/|www\.)[^\s]+)/i);
     if (urlMatch) {
-      const valid = normalizeAndValidateUrl(urlMatch[1]);
+      const cleanedUrl = urlMatch[1].replace(/[.,;:!?)]+$/, '');
+      const valid = normalizeAndValidateUrl(cleanedUrl);
       if (!valid) {
         appendMessage('error', `Invalid URL in message: "${urlMatch[1]}".`);
         return;

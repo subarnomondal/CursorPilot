@@ -13,6 +13,13 @@
 
 ---
 
+## Demo
+
+<!-- Drag & drop your screen recording (.mp4 or .gif) into README.md on GitHub to embed it here -->
+![CursorPilot Demo](assets/demo.gif)
+
+---
+
 ## Why CursorPilot?
 
 CursorPilot pairs a **live Chromium browser** with a **resizable AI Copilot sidebar** and a **visible AI cursor** (`600ms` smooth easing + click ripple) so you can watch every step in real time—or run full QA & defensive security audits with one click.
