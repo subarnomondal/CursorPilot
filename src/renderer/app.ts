@@ -53,6 +53,7 @@ interface CursorPilotAPI {
   clearLogs: () => Promise<void>;
   exportLogs: (format: 'json' | 'markdown' | 'html') => Promise<string>;
   onLogEntry: (cb: (entry: ErrorLogEntry) => void) => void;
+  onUpdateAvailable: (cb: (info: { version: string; url: string }) => void) => void;
 }
 
 const api = (window as unknown as { cursorPilot: CursorPilotAPI }).cursorPilot;
@@ -258,6 +259,10 @@ document.getElementById('btn-logs-html')?.addEventListener('click', () => void d
 api.onLogEntry((entry) => {
   allLogs.push(entry);
   renderLogs();
+});
+
+api.onUpdateAvailable(({ version, url }) => {
+  appendMessage('assistant', `New update available: CursorPilot v${version}! Download it at ${url}`);
 });
 
 // URL bar controls
@@ -515,8 +520,22 @@ document.getElementById('btn-confirm-deny')?.addEventListener('click', () => {
 });
 
 // Agent events
+let lastCountdownEl: HTMLDivElement | null = null;
+let lastRunPayload: { goal: string; startUrl?: string; siteLock?: boolean; forceNavigate?: boolean } | null = null;
+
 api.onAgentStep((text) => {
   stepLog.textContent = text;
+  if (/^Rate limit \(429\) — retrying in \d+s/.test(text)) {
+    if (!lastCountdownEl) {
+      lastCountdownEl = document.createElement('div');
+      lastCountdownEl.className = 'msg step';
+      chatMessages.appendChild(lastCountdownEl);
+    }
+    lastCountdownEl.textContent = text;
+    chatMessages.scrollTop = chatMessages.scrollHeight;
+    return;
+  }
+  lastCountdownEl = null;
   appendMessage('step', text);
 });
 function playDoneChime(): void {
@@ -562,8 +581,30 @@ api.onAgentDone((answer) => {
   }
 });
 api.onAgentError((msg) => {
+  lastCountdownEl = null;
   stepLog.textContent = 'Error.';
-  appendMessage('error', msg);
+  const div = document.createElement('div');
+  div.className = 'msg error';
+  div.textContent = msg;
+  if (lastRunPayload) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn-surface btn-xs';
+    btn.style.marginTop = '6px';
+    btn.style.display = 'block';
+    btn.textContent = 'Continue';
+    const payload = lastRunPayload;
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      setRunning(true);
+      stepLog.textContent = 'Continuing...';
+      await api.startAgent({ ...payload, forceNavigate: false });
+      setRunning(false);
+    });
+    div.appendChild(btn);
+  }
+  chatMessages.appendChild(div);
+  chatMessages.scrollTop = chatMessages.scrollHeight;
   setRunning(false);
 });
 
@@ -572,6 +613,7 @@ const SLASH_COMMANDS = [
   { cmd: '/error', usage: '/error [question]', desc: 'Analyze recent error logs' },
   { cmd: '/test', usage: '/test [notes]', desc: 'Run Test Site QA crawl' },
   { cmd: '/security', usage: '/security [notes]', desc: 'Run Security Audit' },
+  { cmd: '/bounty', usage: '/bounty [notes]', desc: 'Generate Bug Bounty report' },
   { cmd: '/open', usage: '/open <url>', desc: 'Open URL in current tab' },
   { cmd: '/tab', usage: '/tab [url]', desc: 'Open a new browser tab' },
   { cmd: '/inspect', usage: '/inspect', desc: 'Open Chrome DevTools' },
@@ -708,6 +750,35 @@ chatForm.addEventListener('submit', async (e) => {
     btnExtremeTest.click();
     return;
   }
+  if (/^\/bounty\b/i.test(rawGoal)) {
+    const fieldUrl = startUrlInput.value.trim() || urlInput.value.trim();
+    const valid = normalizeAndValidateUrl(fieldUrl);
+    if (!valid) {
+      appendMessage('error', 'Please enter a valid Website link before running /bounty.');
+      return;
+    }
+    const notes = rawGoal.replace(/^\/bounty\s*/i, '').trim();
+    goalInput.value = '';
+    startUrlInput.value = valid;
+    siteLockToggle.checked = true;
+    appendMessage('user', rawGoal);
+    setRunning(true);
+    stepLog.textContent = 'Running authorized Bug Bounty assessment...';
+    await api.startAgent({
+      goal: [
+        `Authorized Bug Bounty Assessment on ${valid} (non-destructive, stay on same domain):`,
+        '1. Run check_tech_stack, check_security_headers, check_cookies, check_auth, check_dom_security, check_exposed_paths, and get_errors.',
+        notes ? `2. Scope notes: ${notes}` : '',
+        '3. Finish with {"action":"report","summary":"..."} formatted as a Bug Bounty Report: Title, Severity & CVSS, Target/Endpoint, Safe Evidence, Steps to Reproduce (non-destructive), Impact, and Remediation.',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+      startUrl: valid,
+      siteLock: true,
+    });
+    setRunning(false);
+    return;
+  }
 
   if (/^\/(chat|error)\b/i.test(rawGoal)) {
     const isErrorCmd = /^\/error\b/i.test(rawGoal);
@@ -768,12 +839,13 @@ chatForm.addEventListener('submit', async (e) => {
   appendMessage('user', rawGoal);
   setRunning(true);
   stepLog.textContent = 'Starting...';
-  await api.startAgent({
+  lastRunPayload = {
     goal,
     startUrl,
     siteLock: siteLockToggle.checked,
     forceNavigate,
-  });
+  };
+  await api.startAgent(lastRunPayload);
   setRunning(false);
 });
 
@@ -827,11 +899,12 @@ btnExtremeTest.addEventListener('click', async () => {
 
   const custom = goalInput.value.trim();
   const extremeGoal = [
-    `Perform an authorized defensive cybersecurity & extreme QA audit of ${valid} (stay on same domain):`,
-    '1. Run check_security_headers, check_cookies, check_auth, inspect_devtools, check_dom_security, and check_exposed_paths.',
-    '2. Crawl up to 10 internal pages and run get_errors, check_links, check_images, check_performance, check_accessibility, and check_responsive.',
-    custom ? `3. Additional authorized test instructions: ${custom}` : '',
-    '4. Finish with {"action":"report","summary":"..."} detailing severity-ranked findings (Critical/High/Medium/Low), cookie/auth posture, broken links, QA issues, and concrete remediation fixes.',
+    `Authorized Automated Vulnerability Assessment of ${valid} (non-destructive, stay on same domain):`,
+    '1. Reconnaissance: Run check_tech_stack and inspect_devtools to detect frameworks, server headers, and endpoints.',
+    '2. Security Testing: Run check_security_headers, check_cookies, check_auth, check_dom_security, and check_exposed_paths.',
+    '3. Browser & Network Analysis: Run get_errors and check_links; distinguish ordinary browser errors from security issues.',
+    custom ? `4. Custom authorized scope: ${custom}` : '',
+    '5. Finish with {"action":"report","summary":"..."} containing: Executive Summary, Target & Scope, Technologies Detected, Tests Performed, Confirmed vs. Potential Vulnerabilities (Critical/High/Medium/Low/Informational + CVSS if evidenced), Evidence & Affected Components, Remediation Examples, and Overall Assessment.',
   ]
     .filter(Boolean)
     .join('\n');

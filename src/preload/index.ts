@@ -58,4 +58,7 @@ contextBridge.exposeInMainWorld('cursorPilot', {
   onLogEntry: (cb: (entry: unknown) => void) => {
     ipcRenderer.on('logs:entry', (_e, entry) => cb(entry));
   },
+  onUpdateAvailable: (cb: (info: { version: string; url: string }) => void) => {
+    ipcRenderer.on('app:update-available', (_e, info: { version: string; url: string }) => cb(info));
+  },
 });

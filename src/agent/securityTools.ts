@@ -204,6 +204,63 @@ export async function checkDomSecurity(wc: WebContents, logger: ErrorLogger): Pr
   return `DOM Security: unsafeBlank=${res.unsafeBlank}, inlineHandlers=${res.inlineHandlers}, mixedContent=${res.mixedContent}`;
 }
 
+export async function checkTechStack(wc: WebContents, logger: ErrorLogger): Promise<string> {
+  const siteUrl = wc.getURL();
+  const info = await evalPage<{
+    generator: string;
+    frameworks: string[];
+    endpoints: string[];
+  }>(
+    wc,
+    `(() => {
+      const gen = document.querySelector('meta[name="generator"]')?.getAttribute('content') || '';
+      const fw = [];
+      if (window.__NEXT_DATA__ || document.getElementById('__next')) fw.push('Next.js');
+      if (window.__NUXT__ || document.getElementById('__nuxt')) fw.push('Nuxt.js');
+      if (document.querySelector('[data-reactroot], [data-reactid]') || window.React) fw.push('React');
+      if (window.Vue || document.querySelector('[data-v-]')) fw.push('Vue.js');
+      if (window.ng || document.querySelector('[ng-version]')) fw.push('Angular');
+      if (window.jQuery) fw.push('jQuery ' + (window.jQuery.fn?.jquery || ''));
+      const endpoints = Array.from(new Set(
+        Array.from(document.querySelectorAll('a[href]'))
+          .map(a => { try { return new URL(a.href).pathname; } catch { return ''; } })
+          .filter(Boolean)
+      )).slice(0, 20);
+      return { generator: gen, frameworks: fw, endpoints };
+    })()`
+  );
+
+  let serverHeader = '';
+  let poweredBy = '';
+  if (/^https?:\/\//i.test(siteUrl)) {
+    try {
+      const res = await fetch(siteUrl, { method: 'HEAD', signal: AbortSignal.timeout(5000) });
+      serverHeader = res.headers.get('server') || '';
+      poweredBy = res.headers.get('x-powered-by') || '';
+      if (poweredBy || serverHeader) {
+        logger.addEntry({
+          siteUrl,
+          type: 'security.info_disclosure',
+          severity: 'info',
+          message: `Server/Tech headers exposed: ${[serverHeader, poweredBy].filter(Boolean).join(', ')}`,
+        });
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  return [
+    `Tech Stack & Recon (${siteUrl}):`,
+    `- Frameworks: ${info.frameworks.join(', ') || 'None detected'}`,
+    info.generator ? `- Meta Generator: ${info.generator}` : '',
+    serverHeader || poweredBy ? `- Headers: Server=${serverHeader || 'hidden'}, X-Powered-By=${poweredBy || 'hidden'}` : '',
+    `- Sample Endpoints (${info.endpoints.length}): ${info.endpoints.join(', ') || '(none)'}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
 export async function checkExposedPaths(wc: WebContents, logger: ErrorLogger): Promise<string> {
   const siteUrl = wc.getURL();
   let origin = '';

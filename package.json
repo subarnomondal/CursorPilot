@@ -1,6 +1,6 @@
 {
   "name": "cursorpilot",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "CursorPilot: Chromium browser with an AI chat sidebar and visible AI cursor",
   "author": "RIVU",
   "main": "dist/main/index.js",

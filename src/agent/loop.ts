@@ -23,6 +23,7 @@ import {
   checkDomSecurity,
   checkExposedPaths,
   checkSecurityHeaders,
+  checkTechStack,
   inspectDevTools,
 } from './securityTools';
 
@@ -49,6 +50,7 @@ export type AgentAction =
   | { action: 'inspect_devtools' }
   | { action: 'check_dom_security' }
   | { action: 'check_exposed_paths' }
+  | { action: 'check_tech_stack' }
   | { action: 'report'; summary: string };
 
 export interface AgentCallbacks {
@@ -80,7 +82,7 @@ Rules:
 
 const AUDIT_TOOLS_PROMPT = `
 Audit/Security actions (also valid JSON):
-{"action":"get_errors"} | {"action":"check_links"} | {"action":"check_images"} | {"action":"check_forms"} | {"action":"check_performance"} | {"action":"check_accessibility"} | {"action":"check_responsive","widths":[375,768,1280]} | {"action":"check_security_headers"} | {"action":"check_cookies"} | {"action":"check_auth"} | {"action":"inspect_devtools"} | {"action":"check_dom_security"} | {"action":"check_exposed_paths"} | {"action":"report","summary":"..."}`;
+{"action":"get_errors"} | {"action":"check_links"} | {"action":"check_images"} | {"action":"check_forms"} | {"action":"check_performance"} | {"action":"check_accessibility"} | {"action":"check_responsive","widths":[375,768,1280]} | {"action":"check_security_headers"} | {"action":"check_cookies"} | {"action":"check_auth"} | {"action":"inspect_devtools"} | {"action":"check_dom_security"} | {"action":"check_exposed_paths"} | {"action":"check_tech_stack"} | {"action":"report","summary":"..."}`;
 
 export function parseAndValidateAction(raw: string): AgentAction {
   const cleaned = raw
@@ -149,6 +151,7 @@ export function parseAndValidateAction(raw: string): AgentAction {
     case 'inspect_devtools':
     case 'check_dom_security':
     case 'check_exposed_paths':
+    case 'check_tech_stack':
       return { action };
     case 'check_responsive':
       return {
@@ -568,6 +571,12 @@ export class AgentRunner {
           callbacks.onStep(`Step ${step}: Checking exposed config paths...`);
           const res = await checkExposedPaths(wc, errorLogger);
           history.push(`check_exposed_paths -> ${res.slice(0, 3000)}`);
+          continue;
+        }
+        if (action.action === 'check_tech_stack' && errorLogger) {
+          callbacks.onStep(`Step ${step}: Running reconnaissance (tech stack & endpoints)...`);
+          const res = await checkTechStack(wc, errorLogger);
+          history.push(`check_tech_stack -> ${res.slice(0, 3000)}`);
           continue;
         }
 

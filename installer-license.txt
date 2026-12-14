@@ -1,4 +1,4 @@
-CursorPilot v1.0.0
+CursorPilot v1.0.1
 Developer: RIVU
 GitHub: https://github.com/subarnomondal (Star & follow to support!)
 Copyright (c) 2026 RIVU

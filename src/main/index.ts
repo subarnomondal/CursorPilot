@@ -155,8 +155,40 @@ function createWindow(): void {
   createTab('https://www.google.com', true);
 }
 
+function isNewerVersion(latest: string, current: string): boolean {
+  const a = latest.split('.').map((n) => parseInt(n, 10) || 0);
+  const b = current.split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    if ((a[i] || 0) > (b[i] || 0)) return true;
+    if ((a[i] || 0) < (b[i] || 0)) return false;
+  }
+  return false;
+}
+
+async function checkForUpdates(): Promise<void> {
+  try {
+    const res = await fetch('https://api.github.com/repos/subarnomondal/CursorPilot/releases/latest', {
+      headers: { 'User-Agent': 'CursorPilot' },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return;
+    const data = (await res.json()) as { tag_name?: string; html_url?: string };
+    const latest = (data.tag_name || '').replace(/^v/i, '').trim();
+    const current = app.getVersion();
+    if (latest && isNewerVersion(latest, current)) {
+      mainWindow?.webContents.send('app:update-available', {
+        version: latest,
+        url: data.html_url || 'https://github.com/subarnomondal/CursorPilot/releases',
+      });
+    }
+  } catch {
+    // Ignore offline / network errors
+  }
+}
+
 app.whenReady().then(() => {
   createWindow();
+  setTimeout(() => void checkForUpdates(), 3000);
 
   ipcMain.handle('browser:navigate', (_e, rawUrl: string) => {
     const active = getActiveTab();

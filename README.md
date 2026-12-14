@@ -54,7 +54,7 @@ Type `/` in the chat box to open the command palette (`Tab` or click to autocomp
 | `/chat <question>` | Chat directly with your active AI model (no browser automation) |
 | `/error [question]` | Analyze recent browser & network error logs and suggest fixes |
 | `/test [notes]` | Crawl same-domain pages and run QA checks (`links`, `images`, `a11y`, `perf`, `responsive`) |
-| `/security [notes]` | Run defensive security audit (`headers`, `cookies`, `auth`, `DOM`, `exposed paths`) |
+| `/security [notes]` | Run 7-stage Automated Vulnerability Assessment (`check_tech_stack`, `headers`, `cookies`, `auth`, `DOM`, `exposed paths`, CVSS & remediation) |
 | `/open <url>` | Navigate the active tab to `<url>` |
 | `/tab [url]` | Open a new browser tab |
 | `/inspect` | Open Chrome DevTools |
@@ -77,7 +77,7 @@ On first launch, open **Settings → API Keys**, pick a provider, and add one or
 
 ## Packaging & MCP Server
 
-- **Windows One-Click Installer:** Double-click `deploy.bat` (cleans old builds, embeds `assets/icon.ico`, outputs `dist\CursorPilot Setup 1.0.0.exe`).
+- **Windows One-Click Installer:** Double-click `deploy.bat` (cleans old builds, embeds `assets/icon.ico`, outputs `dist\CursorPilot Setup 1.0.1.exe`).
 - **CLI Build:** `npm run package`
 - **Stdio MCP Server:** `npm run mcp` (exposes `inspect_security_headers`, `check_exposed_paths`, `read_recent_logs`).
 
