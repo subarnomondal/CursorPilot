@@ -54,6 +54,7 @@ interface CursorPilotAPI {
   exportLogs: (format: 'json' | 'markdown' | 'html') => Promise<string>;
   onLogEntry: (cb: (entry: ErrorLogEntry) => void) => void;
   onUpdateAvailable: (cb: (info: { version: string; url: string }) => void) => void;
+  getVersion: () => Promise<string>;
 }
 
 const api = (window as unknown as { cursorPilot: CursorPilotAPI }).cursorPilot;
@@ -306,7 +307,7 @@ function normalizeAndValidateUrl(raw: string): string | null {
   const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   try {
     const parsed = new URL(withProto);
-    if (!parsed.hostname || !parsed.hostname.includes('.')) return null;
+    if (!parsed.hostname || (!parsed.hostname.includes('.') && parsed.hostname !== 'localhost')) return null;
     return parsed.toString();
   } catch {
     return null;
@@ -958,6 +959,9 @@ window.addEventListener('resize', () => {
 
 // First-run check & restore last used link
 void (async () => {
+  const ver = await api.getVersion();
+  const verEl = document.getElementById('app-version');
+  if (verEl && ver) verEl.textContent = `v${ver}`;
   allLogs = await api.getLogs();
   renderLogs();
   const lastUrl = localStorage.getItem('cp_last_url');

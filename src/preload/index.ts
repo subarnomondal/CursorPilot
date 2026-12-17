@@ -30,6 +30,7 @@ contextBridge.exposeInMainWorld('cursorPilot', {
   },
 
   getSettings: (): Promise<SettingsPayload> => ipcRenderer.invoke('settings:get'),
+  getVersion: (): Promise<string> => ipcRenderer.invoke('app:version'),
   saveSettings: (s: SettingsPayload): Promise<void> => ipcRenderer.invoke('settings:save', s),
 
   startAgent: (payload: { goal: string; startUrl?: string; siteLock?: boolean; forceNavigate?: boolean }): Promise<void> =>

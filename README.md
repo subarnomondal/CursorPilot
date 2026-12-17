@@ -15,8 +15,9 @@
 
 ## Demo
 
-<!-- Drag & drop your screen recording (.mp4 or .gif) into README.md on GitHub to embed it here -->
-![CursorPilot Demo](assets/demo.gif)
+<video src="assets/demo.mp4" controls width="100%"></video>
+
+[Watch Demo Video](assets/demo.mp4)
 
 ---
 

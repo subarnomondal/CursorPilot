@@ -7,6 +7,7 @@ import {
   observePage,
   scrollPage,
   typeText,
+  waitForLoad,
 } from './cdp';
 import { ErrorLogger } from './errorLogger';
 import {
@@ -77,7 +78,8 @@ Reply ONLY with one compact JSON object (no markdown, no prose):
 
 Rules:
 - Never repeat completed steps. Never revisit Starting URL if already past it.
-- Use exact [id] from Interactive Elements. Scroll if target is missing.
+- Use exact [id] from Interactive Elements. Scroll down if target or answer is not visible yet.
+- Answer strictly from Visible Page Text on the live page (never guess from memory).
 - Reply with "done" as soon as the goal is satisfied.`;
 
 const AUDIT_TOOLS_PROMPT = `
@@ -447,7 +449,7 @@ export class AgentRunner {
         const obs = await observePage(wc);
         const userPrompt = [
           `Goal: ${goal}`,
-          `Current Page: "${obs.title}" (${obs.url})`,
+          `Current Page: "${obs.title}" (${obs.url}) | Scroll: ${obs.scrollPercent}%${obs.hasMoreBelow ? ' (more content below)' : ' (end of page)'}`,
           obs.pageText ? `Visible Page Text:\n${obs.pageText}` : '',
           this.sessionMemory.length ? `Previous Tasks in Session:\n${this.sessionMemory.join('\n')}` : '',
           history.length
@@ -619,8 +621,10 @@ export class AgentRunner {
           }
           callbacks.onStep(`Step ${step}: Navigating to ${action.url}...`);
           history.push(`goto ${action.url}`);
+          const loadP = waitForLoad(wc, 4000);
           await navigateTo(wc, action.url);
-          await sleep(1500);
+          await loadP;
+          await sleep(400);
           continue;
         }
 
@@ -667,14 +671,18 @@ export class AgentRunner {
         if (action.action === 'click') {
           callbacks.onStep(`Step ${step}: Clicking ${label}...`);
           history.push(`click ${label}`);
-          await moveCursorAndClick(wc, pos.x, pos.y);
-          await sleep(800);
+          const loadP = waitForLoad(wc, 2200);
+          await moveCursorAndClick(wc, pos.x, pos.y, pos.rect, 'Clicking');
+          await loadP;
+          await sleep(300);
         } else if (action.action === 'type') {
           callbacks.onStep(`Step ${step}: Typing into ${label}...`);
           history.push(`type "${action.text}" into ${label}`);
-          await moveCursorAndClick(wc, pos.x, pos.y);
+          await moveCursorAndClick(wc, pos.x, pos.y, pos.rect, 'Typing');
+          const loadP = action.submit ? waitForLoad(wc, 2500) : Promise.resolve();
           await typeText(wc, action.text, action.submit);
-          await sleep(800);
+          await loadP;
+          await sleep(300);
         }
         if (step === maxSteps) {
           const more = await callbacks.confirmSensitive(

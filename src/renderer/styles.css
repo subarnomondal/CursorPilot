@@ -248,6 +248,12 @@ body {
   color: #ffffff;
 }
 
+.app-version {
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 10.5px;
+  color: #71717a;
+}
+
 .active-site {
   font-family: 'JetBrains Mono', ui-monospace, monospace;
   font-size: 11px;

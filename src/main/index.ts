@@ -140,7 +140,7 @@ function createWindow(): void {
     height: 900,
     minWidth: 960,
     minHeight: 640,
-    title: 'CursorPilot',
+    title: `CursorPilot v${app.getVersion()}`,
     icon: nativeImage.createFromPath(path.join(app.getAppPath(), 'assets', 'icon.png')),
     backgroundColor: '#000000',
     webPreferences: {
@@ -227,6 +227,7 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle('settings:get', () => loadSettings());
+  ipcMain.handle('app:version', () => app.getVersion());
   ipcMain.handle('settings:save', (_e, settings: AppSettings) => {
     saveSettings(settings);
   });

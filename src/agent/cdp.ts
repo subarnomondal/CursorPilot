@@ -14,6 +14,8 @@ export interface PageObservation {
   title: string;
   url: string;
   pageText: string;
+  scrollPercent: number;
+  hasMoreBelow: boolean;
   elements: ObservedElement[];
   formattedList: string;
 }
@@ -117,18 +119,39 @@ export async function observePage(wc: WebContents): Promise<PageObservation> {
       elements.push({ id, role, name, value: value || undefined, href: href || undefined, sensitive });
     }
 
-    const rawText = (document.body && document.body.innerText) ? document.body.innerText : '';
-    const pageText = rawText.replace(/\\s+/g, ' ').trim().slice(0, 750);
+    const mainEl = document.querySelector('main, article, [role="main"]');
+    const rawText = (mainEl && mainEl.innerText)
+      ? mainEl.innerText
+      : (document.body && document.body.innerText ? document.body.innerText : '');
+    const cleanText = rawText.replace(/\\s+/g, ' ').trim();
+    const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+    const scrollRatio = Math.min(1, Math.max(0, window.scrollY / maxScroll));
+    const scrollPercent = Math.round(scrollRatio * 100);
+    const hasMoreBelow = window.scrollY + window.innerHeight < document.documentElement.scrollHeight - 40;
+    const startIdx = cleanText.length > 1800 ? Math.floor((cleanText.length - 1800) * scrollRatio) : 0;
+    const pageText = cleanText.slice(startIdx, startIdx + 1800);
 
     return {
       title: document.title || '',
       url: window.location.href || '',
       pageText,
+      scrollPercent,
+      hasMoreBelow,
       elements
     };
   })()`;
 
-  const data = await evalInPage<{ title: string; url: string; pageText: string; elements: ObservedElement[] }>(wc, script);
+  await injectCursor(wc);
+  await evalInPage<void>(wc, `window.__cursorPilot && (window.__cursorPilot.setStatus('Reading'), window.__cursorPilot.showScan());`).catch(() => {});
+
+  const data = await evalInPage<{
+    title: string;
+    url: string;
+    pageText: string;
+    scrollPercent: number;
+    hasMoreBelow: boolean;
+    elements: ObservedElement[];
+  }>(wc, script);
   const formattedList = data.elements
     .map((el) => {
       const extra = el.value ? ` val="${el.value}"` : el.href && !el.name ? ` -> ${el.href}` : '';
@@ -140,34 +163,63 @@ export async function observePage(wc: WebContents): Promise<PageObservation> {
     title: data.title,
     url: data.url,
     pageText: data.pageText || '',
+    scrollPercent: data.scrollPercent ?? 0,
+    hasMoreBelow: Boolean(data.hasMoreBelow),
     elements: data.elements,
     formattedList,
   };
 }
 
-export async function getElementCenter(wc: WebContents, id: number): Promise<{ x: number; y: number } | null> {
+export async function getElementCenter(
+  wc: WebContents,
+  id: number
+): Promise<{ x: number; y: number; rect: { left: number; top: number; width: number; height: number } } | null> {
   const script = `(() => {
     const el = document.querySelector('[data-cp-id="${id}"]');
     if (!el) return null;
-    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-    const rect = el.getBoundingClientRect();
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' });
+    return true;
+  })()`;
+  const found = await evalInPage<boolean | null>(wc, script);
+  if (!found) return null;
+  await sleep(320);
+
+  const rectScript = `(() => {
+    const el = document.querySelector('[data-cp-id="${id}"]');
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
     return {
-      x: rect.left + rect.width / 2,
-      y: rect.top + rect.height / 2
+      x: r.left + r.width / 2,
+      y: r.top + r.height / 2,
+      rect: { left: r.left, top: r.top, width: r.width, height: r.height }
     };
   })()`;
-  const pos = await evalInPage<{ x: number; y: number } | null>(wc, script);
-  if (pos) {
-    await sleep(60);
-  }
-  return pos;
+  return evalInPage<{ x: number; y: number; rect: { left: number; top: number; width: number; height: number } } | null>(
+    wc,
+    rectScript
+  );
 }
 
-export async function moveCursorAndClick(wc: WebContents, x: number, y: number): Promise<void> {
+export async function moveCursorAndClick(
+  wc: WebContents,
+  x: number,
+  y: number,
+  rect?: { left: number; top: number; width: number; height: number },
+  statusLabel = 'Clicking'
+): Promise<void> {
   await injectCursor(wc);
+  await evalInPage<void>(wc, `window.__cursorPilot && window.__cursorPilot.setStatus(${JSON.stringify(statusLabel)});`);
+  if (rect) {
+    await evalInPage<void>(
+      wc,
+      `window.__cursorPilot && window.__cursorPilot.highlightRect(${rect.left}, ${rect.top}, ${rect.width}, ${rect.height});`
+    );
+  }
   await evalInPage<void>(wc, `window.__cursorPilot && window.__cursorPilot.moveTo(${x}, ${y});`);
-  await sleep(620);
+  await sleep(860);
   await evalInPage<void>(wc, `window.__cursorPilot && window.__cursorPilot.clickRipple(${x}, ${y});`);
+  await sleep(280);
+  await evalInPage<void>(wc, `window.__cursorPilot && window.__cursorPilot.clearHighlight();`).catch(() => {});
 
   ensureDebuggerAttached(wc);
   await wc.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
@@ -189,6 +241,33 @@ export async function moveCursorAndClick(wc: WebContents, x: number, y: number):
 
 export async function typeText(wc: WebContents, text: string, submit: boolean): Promise<void> {
   ensureDebuggerAttached(wc);
+  const modifier = process.platform === 'darwin' ? 4 : 2; // Meta=4, Ctrl=2
+  await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
+    type: 'keyDown',
+    key: 'a',
+    code: 'KeyA',
+    modifiers: modifier,
+    windowsVirtualKeyCode: 65,
+  });
+  await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
+    type: 'keyUp',
+    key: 'a',
+    code: 'KeyA',
+    modifiers: modifier,
+    windowsVirtualKeyCode: 65,
+  });
+  await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
+    type: 'keyDown',
+    key: 'Backspace',
+    code: 'Backspace',
+    windowsVirtualKeyCode: 8,
+  });
+  await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
+    type: 'keyUp',
+    key: 'Backspace',
+    code: 'Backspace',
+    windowsVirtualKeyCode: 8,
+  });
   await wc.debugger.sendCommand('Input.insertText', { text });
   if (submit) {
     await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
@@ -215,6 +294,22 @@ export async function navigateTo(wc: WebContents, url: string): Promise<void> {
 }
 
 export async function scrollPage(wc: WebContents, direction: 'up' | 'down'): Promise<void> {
-  const delta = direction === 'down' ? 500 : -500;
+  await injectCursor(wc);
+  await evalInPage<void>(wc, `window.__cursorPilot && window.__cursorPilot.setStatus('Scrolling');`).catch(() => {});
+  const delta = direction === 'down' ? 550 : -550;
   await evalInPage<void>(wc, `window.scrollBy({ top: ${delta}, behavior: 'smooth' });`);
+}
+
+export function waitForLoad(wc: WebContents, timeoutMs = 3500): Promise<void> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      wc.removeListener('did-finish-load', finish);
+      resolve();
+    };
+    wc.once('did-finish-load', finish);
+    setTimeout(finish, timeoutMs);
+  });
 }
