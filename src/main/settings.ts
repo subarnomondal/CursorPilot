@@ -9,9 +9,13 @@ export interface AppSettings {
   apiKey: string;
   apiKeys: string[];
   keysByProvider: Record<ProviderId, string[]>;
+  keyTagsByProvider?: Record<ProviderId, string[]>;
   localEndpoint?: string;
   modelId: string;
   maxSteps: number;
+  developerMode?: boolean;
+  voiceAutoRun?: boolean;
+  voiceSpeakReplies?: boolean;
 }
 
 interface StoredSettings {
@@ -19,9 +23,12 @@ interface StoredSettings {
   encryptedApiKey?: string;
   encryptedApiKeys?: string[];
   encryptedKeysByProvider?: Partial<Record<ProviderId, string[]>>;
+  keyTagsByProvider?: Partial<Record<ProviderId, string[]>>;
   localEndpoint?: string;
   modelId: string;
   maxSteps: number;
+  voiceAutoRun?: boolean;
+  voiceSpeakReplies?: boolean;
 }
 
 const DEFAULT_LOCAL_ENDPOINT = 'http://localhost:11434/v1/chat/completions';
@@ -50,8 +57,32 @@ function getSettingsPath(): string {
   return path.join(app.getPath('userData'), 'cursorpilot-settings.json');
 }
 
+function getDevFlagPath(): string {
+  return path.join(app.getPath('userData'), 'developer-mode.flag');
+}
+
+function readDevModeFlag(): boolean {
+  try {
+    const p = getDevFlagPath();
+    return fs.existsSync(p) && fs.readFileSync(p, 'utf-8').trim() === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeDevModeFlag(enabled: boolean): void {
+  const p = getDevFlagPath();
+  if (enabled) {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, '1', 'utf-8');
+  } else if (fs.existsSync(p)) {
+    fs.unlinkSync(p);
+  }
+}
+
 export function loadSettings(): AppSettings {
   const filePath = getSettingsPath();
+  const developerMode = readDevModeFlag();
   if (!fs.existsSync(filePath)) {
     return {
       provider: 'openrouter',
@@ -60,6 +91,7 @@ export function loadSettings(): AppSettings {
       keysByProvider: emptyKeysMap(),
       modelId: DEFAULT_MODEL_BY_PROVIDER.openrouter,
       maxSteps: DEFAULT_MAX_STEPS,
+      developerMode,
     };
   }
 
@@ -101,15 +133,29 @@ export function loadSettings(): AppSettings {
       }
     }
 
+    const keyTagsByProvider: Record<ProviderId, string[]> = {
+      openrouter: Array.isArray(raw.keyTagsByProvider?.openrouter) ? raw.keyTagsByProvider.openrouter : [],
+      groq: Array.isArray(raw.keyTagsByProvider?.groq) ? raw.keyTagsByProvider.groq : [],
+      nvidia: Array.isArray(raw.keyTagsByProvider?.nvidia) ? raw.keyTagsByProvider.nvidia : [],
+      gemini: Array.isArray(raw.keyTagsByProvider?.gemini) ? raw.keyTagsByProvider.gemini : [],
+      cerebras: Array.isArray(raw.keyTagsByProvider?.cerebras) ? raw.keyTagsByProvider.cerebras : [],
+      mistral: Array.isArray(raw.keyTagsByProvider?.mistral) ? raw.keyTagsByProvider.mistral : [],
+      local: [],
+    };
+
     const apiKeys = keysByProvider[provider];
     return {
       provider,
       apiKey: apiKeys[0] || '',
       apiKeys,
       keysByProvider,
+      keyTagsByProvider,
       localEndpoint: raw.localEndpoint || DEFAULT_LOCAL_ENDPOINT,
       modelId: raw.modelId || DEFAULT_MODEL_BY_PROVIDER[provider],
       maxSteps: typeof raw.maxSteps === 'number' && raw.maxSteps > 0 ? raw.maxSteps : DEFAULT_MAX_STEPS,
+      developerMode,
+      voiceAutoRun: Boolean(raw.voiceAutoRun),
+      voiceSpeakReplies: Boolean(raw.voiceSpeakReplies),
     };
   } catch {
     return {
@@ -119,6 +165,7 @@ export function loadSettings(): AppSettings {
       keysByProvider: emptyKeysMap(),
       modelId: DEFAULT_MODEL_BY_PROVIDER.openrouter,
       maxSteps: DEFAULT_MAX_STEPS,
+      developerMode,
     };
   }
 }
@@ -152,6 +199,9 @@ export function saveSettings(settings: AppSettings): void {
       Number.isFinite(settings.maxSteps) && settings.maxSteps > 0
         ? Math.min(100, Math.floor(settings.maxSteps))
         : DEFAULT_MAX_STEPS,
+    keyTagsByProvider: settings.keyTagsByProvider,
+    voiceAutoRun: Boolean(settings.voiceAutoRun),
+    voiceSpeakReplies: Boolean(settings.voiceSpeakReplies),
   };
 
   const hasAny = ALL_PROVIDERS.some((p) => byProvider[p].length > 0);
@@ -170,4 +220,7 @@ export function saveSettings(settings: AppSettings): void {
   }
 
   fs.writeFileSync(filePath, JSON.stringify(stored, null, 2), 'utf-8');
+  if (typeof settings.developerMode === 'boolean') {
+    writeDevModeFlag(settings.developerMode);
+  }
 }

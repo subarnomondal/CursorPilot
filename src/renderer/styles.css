@@ -248,6 +248,12 @@ body {
   color: #ffffff;
 }
 
+.brand-logo {
+  display: block;
+  flex-shrink: 0;
+  border-radius: 6px;
+}
+
 .app-version {
   font-family: 'JetBrains Mono', ui-monospace, monospace;
   font-size: 10.5px;
@@ -687,6 +693,10 @@ button:disabled {
   background: #2a2a2c;
 }
 
+.btn-pill.hidden {
+  display: none;
+}
+
 .btn-primary {
   background: #0ea5e9;
   color: #003751;
@@ -707,6 +717,43 @@ button:disabled {
 
 .btn-danger:hover:not(:disabled) {
   background: rgba(147, 0, 10, 0.55);
+}
+
+.btn-voice {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 9px;
+  border-radius: 8px;
+  background: #1c1b1d;
+  border: 1px solid #3e4850;
+  color: #e5e1e4;
+}
+
+.btn-voice:hover:not(:disabled) {
+  background: #2a2a2c;
+}
+
+.btn-voice.recording {
+  background: rgba(147, 0, 10, 0.45);
+  border-color: #ff6b6b;
+  color: #ffd6d6;
+  animation: voicePulse 1.2s ease-in-out infinite;
+}
+
+.btn-voice svg.hidden,
+.voice-timer.hidden {
+  display: none;
+}
+
+.voice-timer {
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 11px;
+}
+
+@keyframes voicePulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(255, 107, 107, 0.5); }
+  50% { box-shadow: 0 0 0 4px rgba(255, 107, 107, 0); }
 }
 
 /* Errors Tab */

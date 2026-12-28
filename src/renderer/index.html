@@ -43,7 +43,7 @@
     <aside class="chat-pane">
       <header class="chat-header">
         <div class="brand">
-          <span class="pulse-dot"></span>
+          <img src="../../assets/logo-animated.svg" alt="CursorPilot" width="26" height="26" class="brand-logo" />
           <div class="brand-text">
             <span class="brand-name">CursorPilot</span>
             <span id="app-version" class="app-version"></span>
@@ -103,10 +103,15 @@
             <div class="chat-actions">
               <div class="action-group">
                 <button type="button" id="btn-test-site" class="btn-pill" title="Crawl and test this website">Test Site</button>
-                <button type="button" id="btn-extreme-test" class="btn-pill" title="Run full QA + defensive security audit">Security Audit</button>
+                <button type="button" id="btn-extreme-test" class="btn-pill hidden" title="Run full QA + defensive security audit">Security Audit</button>
               </div>
               <div class="action-group">
                 <button type="button" id="btn-stop" class="btn-danger btn-sm" disabled>Stop</button>
+                <button type="button" id="btn-voice" class="btn-voice btn-sm" title="Voice input (click to speak, Esc to stop)" aria-label="Voice input">
+                  <svg id="icon-mic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+                  <svg id="icon-stop-rec" class="hidden" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+                  <span id="voice-timer" class="voice-timer hidden">0:00</span>
+                </button>
                 <button type="submit" id="btn-send" class="btn-primary btn-sm">Run</button>
               </div>
             </div>
@@ -132,6 +137,7 @@
           <button id="btn-logs-md" class="btn-surface btn-xs" type="button">MD</button>
           <button id="btn-logs-html" class="btn-surface btn-xs" type="button">HTML</button>
         </div>
+        <div class="safety-notice" style="padding: 6px 10px; border-bottom: 1px solid #262626;">Website notices logged here come from the visited site, not CursorPilot.</div>
         <div id="errors-list" class="errors-list"></div>
       </div>
     </aside>
@@ -187,6 +193,18 @@
         <label>
           Max Steps
           <input id="input-max-steps" type="number" min="1" max="100" value="20" />
+        </label>
+        <label style="flex-direction: row; align-items: center; gap: 8px; cursor: pointer;">
+          <input id="input-dev-mode" type="checkbox" />
+          <span>Developer / Tester Mode (show Security Audit &amp; bug bounty tools)</span>
+        </label>
+        <label style="flex-direction: row; align-items: center; gap: 8px; cursor: pointer;">
+          <input id="input-voice-autorun" type="checkbox" />
+          <span>Auto-run voice commands</span>
+        </label>
+        <label style="flex-direction: row; align-items: center; gap: 8px; cursor: pointer;">
+          <input id="input-voice-speak" type="checkbox" />
+          <span>Speak final answers aloud</span>
         </label>
       </div>
 

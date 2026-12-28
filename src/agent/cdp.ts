@@ -7,6 +7,7 @@ export interface ObservedElement {
   name: string;
   value?: string;
   href?: string;
+  state?: string;
   sensitive?: boolean;
 }
 
@@ -25,8 +26,18 @@ function sleep(ms: number): Promise<void> {
 }
 
 export function ensureDebuggerAttached(wc: WebContents): void {
+  if (wc.isDestroyed()) {
+    throw new Error('Browser tab was closed.');
+  }
   if (!wc.debugger.isAttached()) {
-    wc.debugger.attach('1.3');
+    try {
+      wc.debugger.attach('1.3');
+    } catch (err) {
+      const msg = (err as Error)?.message || '';
+      if (!msg.includes('already attached')) {
+        throw err;
+      }
+    }
   }
 }
 
@@ -60,33 +71,81 @@ export async function observePage(wc: WebContents): Promise<PageObservation> {
       'input',
       'select',
       'textarea',
+      'summary',
       '[role="button"]',
       '[role="link"]',
       '[role="menuitem"]',
       '[role="tab"]',
+      '[role="checkbox"]',
+      '[role="radio"]',
+      '[role="combobox"]',
+      '[role="option"]',
       '[contenteditable="true"]'
     ].join(',');
 
-    const nodes = Array.from(document.querySelectorAll(selector));
-    const elements = [];
-    let nextId = 1;
+    document.querySelectorAll('[data-cp-id]').forEach((n) => n.removeAttribute('data-cp-id'));
+    const allNodes = Array.from(document.querySelectorAll(selector));
 
-    for (const el of nodes) {
-      if (elements.length >= MAX) break;
+    // Prioritize elements inside the current viewport, then near-viewport elements.
+    const inView = [];
+    const nearView = [];
+    for (const el of allNodes) {
+      if (el.id === '__cursorpilot_root' || el.closest('#__cursorpilot_root')) continue;
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
       const rect = el.getBoundingClientRect();
       const style = window.getComputedStyle(el);
       if (
         rect.width < 2 ||
         rect.height < 2 ||
-        rect.bottom < -200 ||
-        rect.top > window.innerHeight + 900 ||
         style.display === 'none' ||
         style.visibility === 'hidden' ||
-        style.opacity === '0'
+        style.opacity === '0' ||
+        style.pointerEvents === 'none'
       ) {
         continue;
       }
+      if (rect.bottom > 0 && rect.top < window.innerHeight && rect.right > 0 && rect.left < window.innerWidth) {
+        inView.push(el);
+      } else if (rect.bottom >= -200 && rect.top <= window.innerHeight + 900) {
+        nearView.push(el);
+      }
+    }
 
+    const candidates = inView.concat(nearView).slice(0, MAX);
+    const elements = [];
+    let nextId = 1;
+
+    const getLabel = (el) => {
+      const direct = el.getAttribute('aria-label');
+      if (direct) return direct;
+      const labelledBy = el.getAttribute('aria-labelledby');
+      if (labelledBy) {
+        const txt = labelledBy
+          .split(/\\s+/)
+          .map((id) => document.getElementById(id)?.textContent || '')
+          .join(' ')
+          .trim();
+        if (txt) return txt;
+      }
+      if (el.id) {
+        const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+        if (lbl && lbl.textContent) return lbl.textContent;
+      }
+      const wrapLbl = el.closest('label');
+      if (wrapLbl && wrapLbl.textContent) return wrapLbl.textContent;
+      const alt = el.querySelector('img[alt]')?.getAttribute('alt');
+      return (
+        el.getAttribute('placeholder') ||
+        el.getAttribute('title') ||
+        el.innerText ||
+        alt ||
+        el.getAttribute('value') ||
+        el.getAttribute('name') ||
+        ''
+      );
+    };
+
+    for (const el of candidates) {
       const id = nextId++;
       el.setAttribute('data-cp-id', String(id));
 
@@ -94,18 +153,24 @@ export async function observePage(wc: WebContents): Promise<PageObservation> {
       const inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
       const role = el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'input' ? ('input:' + inputType) : tag);
 
-      const rawName =
-        el.getAttribute('aria-label') ||
-        el.getAttribute('placeholder') ||
-        el.getAttribute('title') ||
-        el.innerText ||
-        el.getAttribute('value') ||
-        '';
-      const name = rawName.replace(/\\s+/g, ' ').trim().slice(0, 55);
+      const name = String(getLabel(el)).replace(/\\s+/g, ' ').trim().slice(0, 55);
 
-      const value = ('value' in el && typeof el.value === 'string' && inputType !== 'password')
-        ? el.value.slice(0, 40)
-        : '';
+      let value = '';
+      if (tag === 'select') {
+        const selOpt = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+        value = selOpt ? String(selOpt.text || selOpt.value).trim().slice(0, 40) : '';
+      } else if ('value' in el && typeof el.value === 'string' && inputType !== 'password' && inputType !== 'checkbox' && inputType !== 'radio') {
+        value = el.value.slice(0, 40);
+      } else if (el.isContentEditable) {
+        value = String(el.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 40);
+      }
+
+      const stateParts = [];
+      if (el.checked === true || el.getAttribute('aria-checked') === 'true') stateParts.push('checked');
+      if (el.getAttribute('aria-expanded') === 'true') stateParts.push('expanded');
+      if (el.getAttribute('aria-selected') === 'true') stateParts.push('selected');
+      const state = stateParts.join(',') || undefined;
+
       const rawHref = tag === 'a' ? (el.getAttribute('href') || '') : '';
       const href = rawHref && !rawHref.startsWith('javascript:') ? rawHref.slice(0, 45) : '';
 
@@ -116,14 +181,18 @@ export async function observePage(wc: WebContents): Promise<PageObservation> {
         (formHasPassword && (tag === 'button' || inputType === 'submit')) ||
         sensitiveText.test(name);
 
-      elements.push({ id, role, name, value: value || undefined, href: href || undefined, sensitive });
+      elements.push({ id, role, name, value: value || undefined, href: href || undefined, state, sensitive });
     }
 
     const mainEl = document.querySelector('main, article, [role="main"]');
     const rawText = (mainEl && mainEl.innerText)
       ? mainEl.innerText
       : (document.body && document.body.innerText ? document.body.innerText : '');
-    const cleanText = rawText.replace(/\\s+/g, ' ').trim();
+    let cleanText = rawText.replace(/\\s+/g, ' ').trim();
+    if (cleanText.length < 40) {
+      const metaDesc = document.querySelector('meta[name="description"]')?.getAttribute('content') || '';
+      if (metaDesc) cleanText = (cleanText + ' ' + metaDesc).trim();
+    }
     const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
     const scrollRatio = Math.min(1, Math.max(0, window.scrollY / maxScroll));
     const scrollPercent = Math.round(scrollRatio * 100);
@@ -142,7 +211,7 @@ export async function observePage(wc: WebContents): Promise<PageObservation> {
   })()`;
 
   await injectCursor(wc);
-  await evalInPage<void>(wc, `window.__cursorPilot && (window.__cursorPilot.setStatus('Reading'), window.__cursorPilot.showScan());`).catch(() => {});
+  await evalInPage<void>(wc, `window.__cursorPilot && window.__cursorPilot.setStatus('Reading');`).catch(() => {});
 
   const data = await evalInPage<{
     title: string;
@@ -154,7 +223,11 @@ export async function observePage(wc: WebContents): Promise<PageObservation> {
   }>(wc, script);
   const formattedList = data.elements
     .map((el) => {
-      const extra = el.value ? ` val="${el.value}"` : el.href && !el.name ? ` -> ${el.href}` : '';
+      const parts: string[] = [];
+      if (el.value) parts.push(`val="${el.value}"`);
+      if (el.state) parts.push(`[${el.state}]`);
+      if (el.href && !el.name) parts.push(`-> ${el.href}`);
+      const extra = parts.length ? ` ${parts.join(' ')}` : '';
       return `[${el.id}] ${el.role} "${el.name}"${extra}`;
     })
     .join('\n');
@@ -182,22 +255,33 @@ export async function getElementCenter(
   })()`;
   const found = await evalInPage<boolean | null>(wc, script);
   if (!found) return null;
-  await sleep(320);
 
   const rectScript = `(() => {
     const el = document.querySelector('[data-cp-id="${id}"]');
     if (!el) return null;
     const r = el.getBoundingClientRect();
+    const x = Math.max(1, Math.min(window.innerWidth - 2, r.left + r.width / 2));
+    const y = Math.max(1, Math.min(window.innerHeight - 2, r.top + r.height / 2));
     return {
-      x: r.left + r.width / 2,
-      y: r.top + r.height / 2,
+      x,
+      y,
       rect: { left: r.left, top: r.top, width: r.width, height: r.height }
     };
   })()`;
-  return evalInPage<{ x: number; y: number; rect: { left: number; top: number; width: number; height: number } } | null>(
-    wc,
-    rectScript
-  );
+
+  // Wait until smooth scroll settles (max ~640ms), or return early if already still.
+  type CenterPos = { x: number; y: number; rect: { left: number; top: number; width: number; height: number } };
+  let prev: CenterPos | null = null;
+  for (let i = 0; i < 6; i++) {
+    await sleep(i === 0 ? 80 : 110);
+    const cur: CenterPos | null = await evalInPage<CenterPos | null>(wc, rectScript);
+    if (!cur) return null;
+    if (prev && Math.abs(cur.x - prev.x) < 1 && Math.abs(cur.y - prev.y) < 1) {
+      return cur;
+    }
+    prev = cur;
+  }
+  return prev;
 }
 
 export async function moveCursorAndClick(
@@ -297,19 +381,52 @@ export async function scrollPage(wc: WebContents, direction: 'up' | 'down'): Pro
   await injectCursor(wc);
   await evalInPage<void>(wc, `window.__cursorPilot && window.__cursorPilot.setStatus('Scrolling');`).catch(() => {});
   const delta = direction === 'down' ? 550 : -550;
-  await evalInPage<void>(wc, `window.scrollBy({ top: ${delta}, behavior: 'smooth' });`);
+  // Scroll window first; if page locks window scroll (e.g. app dashboard), scroll the largest inner scroll container.
+  await evalInPage<void>(
+    wc,
+    `(() => {
+      const docStyle = window.getComputedStyle(document.documentElement);
+      const bodyStyle = document.body ? window.getComputedStyle(document.body) : null;
+      const winOverflowHidden = docStyle.overflowY === 'hidden' || (bodyStyle && bodyStyle.overflowY === 'hidden');
+      const canScrollWin = !winOverflowHidden && document.documentElement.scrollHeight > window.innerHeight + 10;
+      if (canScrollWin) {
+        window.scrollBy({ top: ${delta}, behavior: 'auto' });
+        return;
+      }
+      const containers = Array.from(document.querySelectorAll('main, section, div')).filter((el) => {
+        const s = window.getComputedStyle(el);
+        return (s.overflowY === 'auto' || s.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 20;
+      });
+      containers.sort((a, b) => (b.clientWidth * b.clientHeight) - (a.clientWidth * a.clientHeight));
+      if (containers[0]) {
+        containers[0].scrollBy({ top: ${delta}, behavior: 'auto' });
+      } else {
+        window.scrollBy({ top: ${delta}, behavior: 'auto' });
+      }
+    })()`
+  );
+}
+
+export async function waitIfLoading(wc: WebContents, settleMs = 300, timeoutMs = 3500): Promise<void> {
+  await sleep(settleMs);
+  if (wc.isDestroyed() || !wc.isLoading()) return;
+  await waitForLoad(wc, timeoutMs);
 }
 
 export function waitForLoad(wc: WebContents, timeoutMs = 3500): Promise<void> {
   return new Promise((resolve) => {
     let done = false;
+    let timer: ReturnType<typeof setTimeout>;
     const finish = () => {
       if (done) return;
       done = true;
+      clearTimeout(timer);
       wc.removeListener('did-finish-load', finish);
+      wc.removeListener('did-fail-load', finish);
       resolve();
     };
     wc.once('did-finish-load', finish);
-    setTimeout(finish, timeoutMs);
+    wc.once('did-fail-load', finish);
+    timer = setTimeout(finish, timeoutMs);
   });
 }

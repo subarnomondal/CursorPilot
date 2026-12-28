@@ -7,9 +7,13 @@ export interface SettingsPayload {
   apiKey: string;
   apiKeys: string[];
   keysByProvider?: Record<ProviderId, string[]>;
+  keyTagsByProvider?: Record<ProviderId, string[]>;
   localEndpoint?: string;
   modelId: string;
   maxSteps: number;
+  developerMode?: boolean;
+  voiceAutoRun?: boolean;
+  voiceSpeakReplies?: boolean;
 }
 
 contextBridge.exposeInMainWorld('cursorPilot', {
@@ -37,6 +41,8 @@ contextBridge.exposeInMainWorld('cursorPilot', {
     ipcRenderer.invoke('agent:start', payload),
   stopAgent: (): Promise<void> => ipcRenderer.invoke('agent:stop'),
   chatDirect: (prompt: string): Promise<string> => ipcRenderer.invoke('agent:chat', prompt),
+  transcribeAudio: (audioBytes: ArrayBuffer, mimeType: string): Promise<string> =>
+    ipcRenderer.invoke('voice:transcribe', audioBytes, mimeType),
   onAgentStep: (cb: (text: string) => void) => {
     ipcRenderer.on('agent:step', (_e, text: string) => cb(text));
   },

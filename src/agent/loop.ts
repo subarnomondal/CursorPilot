@@ -8,6 +8,7 @@ import {
   scrollPage,
   typeText,
   waitForLoad,
+  waitIfLoading,
 } from './cdp';
 import { ErrorLogger } from './errorLogger';
 import {
@@ -59,6 +60,7 @@ export interface AgentCallbacks {
   onDone: (answer: string) => void;
   onError: (message: string) => void;
   confirmSensitive: (description: string) => Promise<boolean>;
+  getTabs?: () => Array<{ index: number; title: string; active: boolean }>;
   onNewTab?: (url: string) => Promise<void>;
   onSwitchTab?: (index: number) => void;
   onCloseTab?: (index?: number) => void;
@@ -82,9 +84,23 @@ Rules:
 - Answer strictly from Visible Page Text on the live page (never guess from memory).
 - Reply with "done" as soon as the goal is satisfied.`;
 
-const AUDIT_TOOLS_PROMPT = `
-Audit/Security actions (also valid JSON):
-{"action":"get_errors"} | {"action":"check_links"} | {"action":"check_images"} | {"action":"check_forms"} | {"action":"check_performance"} | {"action":"check_accessibility"} | {"action":"check_responsive","widths":[375,768,1280]} | {"action":"check_security_headers"} | {"action":"check_cookies"} | {"action":"check_auth"} | {"action":"inspect_devtools"} | {"action":"check_dom_security"} | {"action":"check_exposed_paths"} | {"action":"check_tech_stack"} | {"action":"report","summary":"..."}`;
+const QA_TOOLS_PROMPT = `
+Audit actions (also valid JSON):
+{"action":"get_errors"} | {"action":"check_links"} | {"action":"check_images"} | {"action":"check_forms"} | {"action":"check_performance"} | {"action":"check_accessibility"} | {"action":"check_responsive","widths":[375,768,1280]} | {"action":"report","summary":"..."}`;
+
+const SECURITY_TOOLS_PROMPT = `
+Security actions (also valid JSON):
+{"action":"check_security_headers"} | {"action":"check_cookies"} | {"action":"check_auth"} | {"action":"inspect_devtools"} | {"action":"check_dom_security"} | {"action":"check_exposed_paths"} | {"action":"check_tech_stack"}`;
+
+const SECURITY_ACTIONS = new Set([
+  'check_security_headers',
+  'check_cookies',
+  'check_auth',
+  'inspect_devtools',
+  'check_dom_security',
+  'check_exposed_paths',
+  'check_tech_stack',
+]);
 
 export function parseAndValidateAction(raw: string): AgentAction {
   const cleaned = raw
@@ -98,8 +114,21 @@ export function parseAndValidateAction(raw: string): AgentAction {
     throw new Error('Response did not contain a JSON object.');
   }
 
-  const obj = JSON.parse(match[0]) as Record<string, unknown>;
-  const action = obj.action;
+  // Repair trailing commas emitted by smaller/free models.
+  const repaired = match[0].replace(/,\s*([}\]])/g, '$1');
+  const obj = JSON.parse(repaired) as Record<string, unknown>;
+  const rawAction = typeof obj.action === 'string' ? obj.action.trim().toLowerCase() : obj.action;
+  const action = rawAction === 'finish' ? 'done' : rawAction;
+  const toInt = (v: unknown): number | null => {
+    if (typeof v === 'number' && Number.isInteger(v)) return v;
+    if (typeof v === 'string' && /^\d+$/.test(v.trim())) return parseInt(v.trim(), 10);
+    return null;
+  };
+  const toBool = (v: unknown): boolean => {
+    if (typeof v === 'boolean') return v;
+    if (typeof v === 'string') return v.trim().toLowerCase() === 'true';
+    return Boolean(v);
+  };
 
   switch (action) {
     case 'goto':
@@ -112,23 +141,31 @@ export function parseAndValidateAction(raw: string): AgentAction {
         throw new Error('"new_tab" requires a non-empty string "url".');
       }
       return { action: 'new_tab', url: obj.url.trim() };
-    case 'switch_tab':
-      if (typeof obj.index !== 'number' || !Number.isInteger(obj.index)) {
+    case 'switch_tab': {
+      const idx = toInt(obj.index);
+      if (idx === null) {
         throw new Error('"switch_tab" requires integer "index".');
       }
-      return { action: 'switch_tab', index: obj.index };
-    case 'close_tab':
-      return { action: 'close_tab', index: typeof obj.index === 'number' ? obj.index : undefined };
-    case 'click':
-      if (typeof obj.id !== 'number' || !Number.isInteger(obj.id)) {
+      return { action: 'switch_tab', index: idx };
+    }
+    case 'close_tab': {
+      const idx = toInt(obj.index);
+      return { action: 'close_tab', index: idx ?? undefined };
+    }
+    case 'click': {
+      const id = toInt(obj.id);
+      if (id === null) {
         throw new Error('"click" requires an integer "id".');
       }
-      return { action: 'click', id: obj.id };
-    case 'type':
-      if (typeof obj.id !== 'number' || !Number.isInteger(obj.id) || typeof obj.text !== 'string') {
+      return { action: 'click', id };
+    }
+    case 'type': {
+      const id = toInt(obj.id);
+      if (id === null || typeof obj.text !== 'string') {
         throw new Error('"type" requires integer "id" and string "text".');
       }
-      return { action: 'type', id: obj.id, text: obj.text, submit: Boolean(obj.submit) };
+      return { action: 'type', id, text: obj.text, submit: toBool(obj.submit) };
+    }
     case 'scroll':
       if (obj.direction !== 'up' && obj.direction !== 'down') {
         throw new Error('"scroll" requires "direction" to be "up" or "down".');
@@ -136,11 +173,13 @@ export function parseAndValidateAction(raw: string): AgentAction {
       return { action: 'scroll', direction: obj.direction };
     case 'wait':
       return { action: 'wait' };
-    case 'done':
-      if (typeof obj.answer !== 'string') {
+    case 'done': {
+      const ans = obj.answer ?? obj.summary ?? obj.text;
+      if (typeof ans !== 'string') {
         throw new Error('"done" requires string "answer".');
       }
-      return { action: 'done', answer: obj.answer };
+      return { action: 'done', answer: ans };
+    }
     case 'get_errors':
     case 'check_links':
     case 'check_images':
@@ -419,25 +458,63 @@ export class AgentRunner {
   ): Promise<void> {
     const resolveWc = () => (typeof getWc === 'function' ? getWc() : getWc);
     const { goal, startUrl, siteLock } = options;
-    const allowedDomain = siteLock && startUrl ? new URL(startUrl).hostname.toLowerCase() : undefined;
+    let allowedDomain: string | undefined;
+    if (siteLock && startUrl) {
+      try {
+        allowedDomain = new URL(startUrl).hostname.toLowerCase();
+      } catch {
+        allowedDomain = undefined;
+      }
+    }
 
     this.abortController = new AbortController();
     const { signal } = this.abortController;
     const history: string[] = [];
+    let lastActionSig = '';
+    let lastPageSig = '';
+    let repeatHint = '';
 
-    const isAuditGoal = /\b(test|audit|security|check_|errors|broken|accessibility|performance|responsive|cookie|header|report)\b/i.test(goal);
+    const isAuditGoal = /\b(test|audit|security|check_[a-z]+|errors|broken|accessibility|performance|responsive|cookie|header|report)\b/i.test(goal);
     const systemPrompt = [
       BASE_SYSTEM_PROMPT,
-      isAuditGoal ? AUDIT_TOOLS_PROMPT : '',
+      isAuditGoal ? QA_TOOLS_PROMPT : '',
+      isAuditGoal && settings.developerMode ? SECURITY_TOOLS_PROMPT : '',
       startUrl ? `Starting URL: ${startUrl}` : '',
       allowedDomain ? `SITE LOCK: Stay on ${allowedDomain} (and subdomains). Never navigate elsewhere.` : '',
     ]
       .filter(Boolean)
       .join('\n');
 
+    const isAllowedUrl = (rawUrl: string): boolean => {
+      if (!allowedDomain) return true;
+      const normalized = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+      try {
+        const targetHost = new URL(normalized).hostname.toLowerCase();
+        return Boolean(targetHost && (targetHost === allowedDomain || targetHost.endsWith('.' + allowedDomain)));
+      } catch {
+        return false;
+      }
+    };
+
     try {
       let maxSteps = settings.maxSteps;
-      for (let step = 1; step <= maxSteps; step++) {
+      for (let step = 1; ; step++) {
+        if (step > maxSteps) {
+          const more = await callbacks.confirmSensitive(
+            `Reached ${maxSteps} steps without finishing. Continue for 10 more steps?`
+          );
+          if (signal.aborted) {
+            callbacks.onStep('Stopped by user.');
+            return;
+          }
+          if (more) {
+            maxSteps += 10;
+            callbacks.onStep(`Continuing for 10 more steps (limit: ${maxSteps})...`);
+          } else {
+            callbacks.onDone(`Stopped at ${maxSteps} steps.`);
+            return;
+          }
+        }
         errorLogger?.setCurrentStep(step);
         if (signal.aborted) {
           callbacks.onStep('Stopped by user.');
@@ -447,18 +524,26 @@ export class AgentRunner {
         const wc = resolveWc();
         // 1. OBSERVE
         const obs = await observePage(wc);
+        const pageSig = `${obs.url}|${obs.title}|${obs.scrollPercent}`;
+        const openTabs = callbacks.getTabs?.() || [];
+        const tabsLine = openTabs.length > 1
+          ? `Open Tabs: ${openTabs.map((t) => `[${t.index}]${t.active ? '*' : ''} ${t.title.slice(0, 28)}`).join(' | ')}`
+          : '';
         const userPrompt = [
           `Goal: ${goal}`,
           `Current Page: "${obs.title}" (${obs.url}) | Scroll: ${obs.scrollPercent}%${obs.hasMoreBelow ? ' (more content below)' : ' (end of page)'}`,
+          tabsLine,
           obs.pageText ? `Visible Page Text:\n${obs.pageText}` : '',
           this.sessionMemory.length ? `Previous Tasks in Session:\n${this.sessionMemory.join('\n')}` : '',
           history.length
             ? `Completed Steps (DO NOT repeat these):\n${history.slice(-8).join('\n')}`
             : 'Completed Steps: (none)',
+          repeatHint,
           `Interactive Elements (${obs.elements.length}):\n${obs.formattedList || '(none)'}`,
         ]
           .filter(Boolean)
           .join('\n\n');
+        repeatHint = '';
 
         // 2. DECIDE (with 1 retry on invalid JSON)
         const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
@@ -482,7 +567,20 @@ export class AgentRunner {
 
         if (signal.aborted) return;
 
+        // Detect stuck/repeating actions on the same page state.
+        const actionSig = JSON.stringify(action);
+        if (actionSig === lastActionSig && pageSig === lastPageSig && action.action !== 'wait' && action.action !== 'scroll') {
+          repeatHint = `Note: Your previous action ${actionSig} produced no change on this page. Try a different element, scroll, or reply with "done".`;
+        }
+        lastActionSig = actionSig;
+        lastPageSig = pageSig;
+
         // 3. ACT
+        if (!settings.developerMode && SECURITY_ACTIONS.has(action.action)) {
+          callbacks.onStep(`Step ${step}: Security tool disabled (Developer / Tester Mode is off).`);
+          history.push(`${action.action} skipped (Developer / Tester Mode is off)`);
+          continue;
+        }
         if (action.action === 'done') {
           this.remember(goal, action.answer);
           callbacks.onDone(action.answer);
@@ -583,6 +681,12 @@ export class AgentRunner {
         }
 
         if (action.action === 'new_tab') {
+          if (!isAllowedUrl(action.url)) {
+            const msg = `Blocked new tab to ${action.url} (Site Lock: stay on ${allowedDomain}).`;
+            callbacks.onStep(`Step ${step}: ${msg}`);
+            history.push(msg);
+            continue;
+          }
           callbacks.onStep(`Step ${step}: Opening new tab ${action.url}...`);
           history.push(`new_tab ${action.url}`);
           await callbacks.onNewTab?.(action.url);
@@ -604,20 +708,11 @@ export class AgentRunner {
         }
 
         if (action.action === 'goto') {
-          if (allowedDomain) {
-            const normalized = /^https?:\/\//i.test(action.url) ? action.url : `https://${action.url}`;
-            let targetHost = '';
-            try {
-              targetHost = new URL(normalized).hostname.toLowerCase();
-            } catch {
-              targetHost = '';
-            }
-            if (!targetHost || (targetHost !== allowedDomain && !targetHost.endsWith('.' + allowedDomain))) {
-              const msg = `Blocked navigation to ${action.url} (Site Lock: stay on ${allowedDomain}).`;
-              callbacks.onStep(`Step ${step}: ${msg}`);
-              history.push(msg);
-              continue;
-            }
+          if (!isAllowedUrl(action.url)) {
+            const msg = `Blocked navigation to ${action.url} (Site Lock: stay on ${allowedDomain}).`;
+            callbacks.onStep(`Step ${step}: ${msg}`);
+            history.push(msg);
+            continue;
           }
           callbacks.onStep(`Step ${step}: Navigating to ${action.url}...`);
           history.push(`goto ${action.url}`);
@@ -670,35 +765,30 @@ export class AgentRunner {
 
         if (action.action === 'click') {
           callbacks.onStep(`Step ${step}: Clicking ${label}...`);
-          history.push(`click ${label}`);
-          const loadP = waitForLoad(wc, 2200);
+          const beforeUrl = obs.url;
           await moveCursorAndClick(wc, pos.x, pos.y, pos.rect, 'Clicking');
-          await loadP;
-          await sleep(300);
+          await waitIfLoading(wc, 350, 3500);
+          const afterUrl = wc.isDestroyed() ? beforeUrl : wc.getURL();
+          history.push(
+            afterUrl !== beforeUrl ? `click ${label} -> navigated to ${afterUrl}` : `click ${label}`
+          );
         } else if (action.action === 'type') {
           callbacks.onStep(`Step ${step}: Typing into ${label}...`);
-          history.push(`type "${action.text}" into ${label}`);
           await moveCursorAndClick(wc, pos.x, pos.y, pos.rect, 'Typing');
-          const loadP = action.submit ? waitForLoad(wc, 2500) : Promise.resolve();
           await typeText(wc, action.text, action.submit);
-          await loadP;
-          await sleep(300);
-        }
-        if (step === maxSteps) {
-          const more = await callbacks.confirmSensitive(
-            `Reached ${maxSteps} steps without finishing. Continue for 10 more steps?`
-          );
-          if (more) {
-            maxSteps += 10;
-            callbacks.onStep(`Continuing for 10 more steps (limit: ${maxSteps})...`);
+          if (action.submit) {
+            await waitIfLoading(wc, 350, 3500);
           } else {
-            callbacks.onDone(`Stopped at ${maxSteps} steps.`);
-            return;
+            await sleep(200);
           }
+          const afterUrl = wc.isDestroyed() ? obs.url : wc.getURL();
+          history.push(
+            afterUrl !== obs.url
+              ? `type "${action.text}" into ${label} (submit) -> navigated to ${afterUrl}`
+              : `type "${action.text}" into ${label}${action.submit ? ' (submit)' : ''}`
+          );
         }
       }
-
-      callbacks.onDone(`Finished after ${maxSteps} steps.`);
     } catch (err) {
       if (signal.aborted) {
         callbacks.onStep('Stopped by user.');

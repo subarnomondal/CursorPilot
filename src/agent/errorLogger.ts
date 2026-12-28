@@ -26,7 +26,7 @@ export class ErrorLogger {
   private pendingRequests = new Map<string, PendingRequest>();
   private currentStep: number | undefined;
   private onNewEntry?: (entry: ErrorLogEntry) => void;
-  private attached = false;
+  private attachedWcs = new WeakSet<WebContents>();
 
   constructor(onNewEntry?: (entry: ErrorLogEntry) => void) {
     this.onNewEntry = onNewEntry;
@@ -115,18 +115,25 @@ export class ErrorLogger {
       }
       return lines.join('\n');
     }
+    const esc = (s: string) =>
+      String(s || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     const rows = this.logs
       .map(
         (l) =>
-          `<tr><td>${l.timestamp}</td><td>${l.severity}</td><td>${l.type}</td><td>${l.siteUrl}</td><td>${l.message}</td></tr>`
+          `<tr><td>${esc(l.timestamp)}</td><td>${esc(l.severity)}</td><td>${esc(l.type)}</td><td>${esc(l.siteUrl)}</td><td>${esc(l.message)}</td></tr>`
       )
       .join('\n');
     return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>CursorPilot Report</title><style>body{font-family:system-ui;padding:20px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:6px 10px;text-align:left;font-size:13px}</style></head><body><h1>CursorPilot Report</h1><table><thead><tr><th>Time</th><th>Severity</th><th>Type</th><th>Site</th><th>Message</th></tr></thead><tbody>${rows}</tbody></table></body></html>`;
   }
 
   attach(wc: WebContents): void {
-    if (this.attached) return;
-    this.attached = true;
+    if (this.attachedWcs.has(wc)) return;
+    this.attachedWcs.add(wc);
 
     if (!wc.debugger.isAttached()) {
       wc.debugger.attach('1.3');
@@ -136,6 +143,8 @@ export class ErrorLogger {
     void wc.debugger.sendCommand('Log.enable').catch(() => {});
     void wc.debugger.sendCommand('Network.enable').catch(() => {});
     void wc.debugger.sendCommand('Security.enable').catch(() => {});
+
+    const reqKey = (requestId: string) => `${wc.id}:${requestId}`;
 
     wc.debugger.on('message', (_event, method, params) => {
       const siteUrl = wc.getURL() || 'about:blank';
@@ -176,13 +185,13 @@ export class ErrorLogger {
           });
         }
       } else if (method === 'Network.requestWillBeSent') {
-        this.pendingRequests.set(params.requestId, {
+        this.pendingRequests.set(reqKey(params.requestId), {
           url: params.request?.url || '',
           method: params.request?.method || 'GET',
           startTime: Date.now(),
         });
       } else if (method === 'Network.responseReceived') {
-        const req = this.pendingRequests.get(params.requestId);
+        const req = this.pendingRequests.get(reqKey(params.requestId));
         const status = params.response?.status as number;
         const url = params.response?.url || req?.url || '';
         const duration = req ? Date.now() - req.startTime : 0;
@@ -204,8 +213,8 @@ export class ErrorLogger {
           });
         }
       } else if (method === 'Network.loadingFinished') {
-        const req = this.pendingRequests.get(params.requestId);
-        this.pendingRequests.delete(params.requestId);
+        const req = this.pendingRequests.get(reqKey(params.requestId));
+        this.pendingRequests.delete(reqKey(params.requestId));
         const bytes = params.encodedDataLength as number;
         if (bytes > 2 * 1024 * 1024 && req) {
           this.addEntry({
@@ -216,8 +225,8 @@ export class ErrorLogger {
           });
         }
       } else if (method === 'Network.loadingFailed') {
-        const req = this.pendingRequests.get(params.requestId);
-        this.pendingRequests.delete(params.requestId);
+        const req = this.pendingRequests.get(reqKey(params.requestId));
+        this.pendingRequests.delete(reqKey(params.requestId));
         if (!params.canceled) {
           this.addEntry({
             siteUrl,

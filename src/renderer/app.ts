@@ -28,22 +28,31 @@ interface CursorPilotAPI {
     apiKey: string;
     apiKeys: string[];
     keysByProvider?: Record<ProviderId, string[]>;
+    keyTagsByProvider?: Record<ProviderId, string[]>;
     localEndpoint?: string;
     modelId: string;
     maxSteps: number;
+    developerMode?: boolean;
+    voiceAutoRun?: boolean;
+    voiceSpeakReplies?: boolean;
   }>;
   saveSettings: (s: {
     provider: ProviderId;
     apiKey: string;
     apiKeys: string[];
     keysByProvider?: Record<ProviderId, string[]>;
+    keyTagsByProvider?: Record<ProviderId, string[]>;
     localEndpoint?: string;
     modelId: string;
     maxSteps: number;
+    developerMode?: boolean;
+    voiceAutoRun?: boolean;
+    voiceSpeakReplies?: boolean;
   }) => Promise<void>;
   startAgent: (payload: { goal: string; startUrl?: string; siteLock?: boolean; forceNavigate?: boolean }) => Promise<void>;
   stopAgent: () => Promise<void>;
   chatDirect: (prompt: string) => Promise<string>;
+  transcribeAudio: (audioBytes: ArrayBuffer, mimeType: string) => Promise<string>;
   onAgentStep: (cb: (text: string) => void) => void;
   onAgentDone: (cb: (answer: string) => void) => void;
   onAgentError: (cb: (msg: string) => void) => void;
@@ -107,6 +116,10 @@ const activeSiteEl = document.getElementById('active-site') as HTMLSpanElement;
 const goalInput = document.getElementById('goal-input') as HTMLTextAreaElement;
 const slashMenu = document.getElementById('slash-menu') as HTMLDivElement;
 const btnSend = document.getElementById('btn-send') as HTMLButtonElement;
+const btnVoice = document.getElementById('btn-voice') as HTMLButtonElement;
+const iconMic = document.getElementById('icon-mic') as HTMLElement;
+const iconStopRec = document.getElementById('icon-stop-rec') as HTMLElement;
+const voiceTimer = document.getElementById('voice-timer') as HTMLSpanElement;
 const btnStop = document.getElementById('btn-stop') as HTMLButtonElement;
 const btnTestSite = document.getElementById('btn-test-site') as HTMLButtonElement;
 const btnExtremeTest = document.getElementById('btn-extreme-test') as HTMLButtonElement;
@@ -138,12 +151,23 @@ const spageKeys = document.getElementById('spage-keys') as HTMLDivElement;
 const providerPills = document.getElementById('provider-pills') as HTMLDivElement;
 const inputModelId = document.getElementById('input-model-id') as HTMLInputElement;
 const inputMaxSteps = document.getElementById('input-max-steps') as HTMLInputElement;
+const inputDevMode = document.getElementById('input-dev-mode') as HTMLInputElement;
+const inputVoiceAutoRun = document.getElementById('input-voice-autorun') as HTMLInputElement;
+const inputVoiceSpeak = document.getElementById('input-voice-speak') as HTMLInputElement;
 
 const confirmModal = document.getElementById('confirm-modal') as HTMLDivElement;
 const confirmText = document.getElementById('confirm-text') as HTMLParagraphElement;
 const doneModal = document.getElementById('done-modal') as HTMLDivElement;
 const doneSummary = document.getElementById('done-summary') as HTMLDivElement;
 let pendingConfirmId: string | null = null;
+let developerMode = false;
+let voiceAutoRun = false;
+let voiceSpeakReplies = false;
+
+function applyDeveloperMode(enabled: boolean): void {
+  developerMode = enabled;
+  btnExtremeTest.classList.toggle('hidden', !enabled);
+}
 
 document.getElementById('btn-done-ok')?.addEventListener('click', () => {
   doneModal.classList.add('hidden');
@@ -162,10 +186,207 @@ function appendMessage(kind: 'user' | 'assistant' | 'step' | 'error', text: stri
 
 function setRunning(running: boolean): void {
   btnSend.disabled = running;
+  btnVoice.disabled = running;
   btnTestSite.disabled = running;
   btnExtremeTest.disabled = running;
   btnStop.disabled = !running;
 }
+
+function normalizeSpokenText(text: string): string {
+  return text
+    .replace(/\b([a-z0-9-]+)\s+dot\s+(com|org|net|io|dev|in|co|ai|gov|edu)\b/gi, '$1.$2')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function encodeWav16k(chunks: Float32Array[], inputRate: number): ArrayBuffer {
+  const totalLen = chunks.reduce((n, c) => n + c.length, 0);
+  const targetRate = 16000;
+  const ratio = inputRate / targetRate;
+  const outLen = Math.max(1, Math.floor(totalLen / ratio));
+  const merged = new Float32Array(totalLen);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.length;
+  }
+  const buf = new ArrayBuffer(44 + outLen * 2);
+  const view = new DataView(buf);
+  const writeStr = (pos: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(pos + i, s.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + outLen * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, outLen * 2, true);
+
+  for (let i = 0; i < outLen; i++) {
+    const start = Math.floor(i * ratio);
+    const end = Math.min(totalLen, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+    let sum = 0;
+    for (let j = start; j < end; j++) sum += merged[j];
+    const sample = Math.max(-1, Math.min(1, sum / (end - start)));
+    view.setInt16(44 + i * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+  }
+  return buf;
+}
+
+// ponytail: ScriptProcessorNode keeps WAV capture in one file with zero AudioWorklet asset overhead; upgrade if Electron removes it.
+let isRecordingVoice = false;
+let activeStream: MediaStream | null = null;
+let activeAudioCtx: AudioContext | null = null;
+let activeProcessor: ScriptProcessorNode | null = null;
+let activeSource: MediaStreamAudioSourceNode | null = null;
+let activeChunks: Float32Array[] = [];
+let activeSampleRate = 48000;
+let recordTimerId: ReturnType<typeof setInterval> | null = null;
+let recordStartMs = 0;
+
+function resetVoiceUi(): void {
+  isRecordingVoice = false;
+  if (recordTimerId) {
+    clearInterval(recordTimerId);
+    recordTimerId = null;
+  }
+  btnVoice.classList.remove('recording');
+  iconMic.classList.remove('hidden');
+  iconStopRec.classList.add('hidden');
+  voiceTimer.classList.add('hidden');
+  voiceTimer.textContent = '0:00';
+  activeProcessor?.disconnect();
+  activeSource?.disconnect();
+  void activeAudioCtx?.close().catch(() => {});
+  activeStream?.getTracks().forEach((t) => t.stop());
+  activeProcessor = null;
+  activeSource = null;
+  activeAudioCtx = null;
+  activeStream = null;
+}
+
+async function stopVoiceRecording(): Promise<void> {
+  if (!isRecordingVoice) return;
+  const chunks = activeChunks;
+  const sampleRate = activeSampleRate;
+  activeChunks = [];
+  resetVoiceUi();
+  if (chunks.length === 0) return;
+
+  btnVoice.disabled = true;
+  stepLog.textContent = 'Transcribing voice...';
+  try {
+    let peak = 0;
+    for (const c of chunks) {
+      for (let i = 0; i < c.length; i++) {
+        const a = Math.abs(c[i]);
+        if (a > peak) peak = a;
+      }
+    }
+    if (peak < 0.003) {
+      stepLog.textContent = 'Mic was silent — check mic volume/mute.';
+      return;
+    }
+    const wavBuf = encodeWav16k(chunks, sampleRate);
+    const rawText = await api.transcribeAudio(wavBuf, 'audio/wav');
+    const text = normalizeSpokenText(rawText);
+    if (!text) {
+      stepLog.textContent = 'No speech detected.';
+      return;
+    }
+    goalInput.value = goalInput.value.trim() ? `${goalInput.value.trim()} ${text}` : text;
+    goalInput.focus();
+    stepLog.textContent = 'Voice ready.';
+    if (voiceAutoRun) chatForm.requestSubmit();
+  } catch (err) {
+    appendMessage('error', (err as Error).message || 'Voice transcription failed.');
+    stepLog.textContent = 'Voice error.';
+  } finally {
+    btnVoice.disabled = btnSend.disabled;
+  }
+}
+
+async function openPreferredMicStream(): Promise<MediaStream> {
+  const initial = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const label = initial.getAudioTracks()[0]?.label || '';
+  const isLoopback = /stereo mix|what u hear|loopback|wave out/i.test(label);
+  if (!isLoopback || !navigator.mediaDevices.enumerateDevices) {
+    return initial;
+  }
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  const realMic = devices.find(
+    (d) =>
+      d.kind === 'audioinput' &&
+      d.deviceId !== 'default' &&
+      /microphone|mic\b/i.test(d.label) &&
+      !/stereo mix|what u hear|loopback|wave out/i.test(d.label)
+  );
+  if (!realMic) return initial;
+  initial.getTracks().forEach((t) => t.stop());
+  return navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: realMic.deviceId } } });
+}
+
+btnVoice.addEventListener('click', async () => {
+  if (isRecordingVoice) {
+    void stopVoiceRecording();
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    appendMessage('error', 'Voice recording is not supported on this device.');
+    return;
+  }
+  try {
+    const stream = await openPreferredMicStream();
+    const ctx = new AudioContext();
+    if (ctx.state === 'suspended') await ctx.resume();
+    const src = ctx.createMediaStreamSource(stream);
+    const proc = ctx.createScriptProcessor(4096, 1, 1);
+    const silent = ctx.createGain();
+    silent.gain.value = 0;
+
+    activeChunks = [];
+    activeStream = stream;
+    activeAudioCtx = ctx;
+    activeSource = src;
+    activeProcessor = proc;
+    activeSampleRate = ctx.sampleRate || 48000;
+    proc.onaudioprocess = (e) => {
+      if (isRecordingVoice) activeChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    };
+    src.connect(proc);
+    proc.connect(silent);
+    silent.connect(ctx.destination);
+
+    isRecordingVoice = true;
+    recordStartMs = Date.now();
+    btnVoice.classList.add('recording');
+    iconMic.classList.add('hidden');
+    iconStopRec.classList.remove('hidden');
+    voiceTimer.classList.remove('hidden');
+    const micName = (stream.getAudioTracks()[0]?.label || 'Mic').replace(/\s*\(.*\)$/, '').slice(0, 24);
+    stepLog.textContent = `Listening (${micName})... click stop or press Esc.`;
+    recordTimerId = setInterval(() => {
+      const secs = Math.floor((Date.now() - recordStartMs) / 1000);
+      voiceTimer.textContent = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
+    }, 500);
+  } catch (err) {
+    resetVoiceUi();
+    appendMessage('error', `Microphone error: ${(err as Error).message || 'Permission denied.'}`);
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && isRecordingVoice) {
+    void stopVoiceRecording();
+  }
+});
 
 function renderLogs(): void {
   const errCount = allLogs.filter((l) => l.severity === 'error').length;
@@ -449,21 +670,24 @@ async function openSettings(isOnboarding = false): Promise<void> {
   inputProvider.value = s.provider || 'openrouter';
   localUrlLabel.classList.toggle('hidden', inputProvider.value !== 'local');
   inputLocalUrl.value = s.localEndpoint || 'http://localhost:11434/v1/chat/completions';
-  const toEntries = (arr?: string[]): KeyEntry[] =>
-    (arr || []).map((k, i) => ({ tag: `Key ${i + 1}`, key: k }));
+  const toEntries = (arr?: string[], tags?: string[]): KeyEntry[] =>
+    (arr || []).map((k, i) => ({ tag: tags?.[i] ?? `Key ${i + 1}`, key: k }));
   draftKeysByProvider = {
-    openrouter: toEntries(s.keysByProvider?.openrouter),
-    groq: toEntries(s.keysByProvider?.groq),
-    nvidia: toEntries(s.keysByProvider?.nvidia),
-    gemini: toEntries(s.keysByProvider?.gemini),
-    cerebras: toEntries(s.keysByProvider?.cerebras),
-    mistral: toEntries(s.keysByProvider?.mistral),
+    openrouter: toEntries(s.keysByProvider?.openrouter, s.keyTagsByProvider?.openrouter),
+    groq: toEntries(s.keysByProvider?.groq, s.keyTagsByProvider?.groq),
+    nvidia: toEntries(s.keysByProvider?.nvidia, s.keyTagsByProvider?.nvidia),
+    gemini: toEntries(s.keysByProvider?.gemini, s.keyTagsByProvider?.gemini),
+    cerebras: toEntries(s.keysByProvider?.cerebras, s.keyTagsByProvider?.cerebras),
+    mistral: toEntries(s.keysByProvider?.mistral, s.keyTagsByProvider?.mistral),
     local: [],
   };
   editingKeyProvider = (s.provider || 'openrouter') as ProviderId;
   selectKeyProvider(editingKeyProvider);
   inputModelId.value = s.modelId;
   inputMaxSteps.value = String(s.maxSteps);
+  inputDevMode.checked = Boolean(s.developerMode);
+  inputVoiceAutoRun.checked = Boolean(s.voiceAutoRun);
+  inputVoiceSpeak.checked = Boolean(s.voiceSpeakReplies);
   onboardingHint.classList.toggle('hidden', !isOnboarding);
   settingsModal.classList.remove('hidden');
 }
@@ -478,15 +702,36 @@ document.getElementById('btn-cancel-settings')?.addEventListener('click', () => 
 });
 document.getElementById('btn-save-settings')?.addEventListener('click', async () => {
   const provider = inputProvider.value as ProviderId;
-  const extractKeys = (entries: KeyEntry[]) => entries.map((e) => e.key.trim()).filter(Boolean);
+  const extractEntries = (entries: KeyEntry[]) => {
+    const valid = entries.map((e) => ({ tag: e.tag.trim(), key: e.key.trim() })).filter((e) => e.key);
+    return { keys: valid.map((e) => e.key), tags: valid.map((e) => e.tag) };
+  };
+
+  const pairs = {
+    openrouter: extractEntries(draftKeysByProvider.openrouter),
+    groq: extractEntries(draftKeysByProvider.groq),
+    nvidia: extractEntries(draftKeysByProvider.nvidia),
+    gemini: extractEntries(draftKeysByProvider.gemini),
+    cerebras: extractEntries(draftKeysByProvider.cerebras),
+    mistral: extractEntries(draftKeysByProvider.mistral),
+  };
 
   const keysByProvider: Record<ProviderId, string[]> = {
-    openrouter: extractKeys(draftKeysByProvider.openrouter),
-    groq: extractKeys(draftKeysByProvider.groq),
-    nvidia: extractKeys(draftKeysByProvider.nvidia),
-    gemini: extractKeys(draftKeysByProvider.gemini),
-    cerebras: extractKeys(draftKeysByProvider.cerebras),
-    mistral: extractKeys(draftKeysByProvider.mistral),
+    openrouter: pairs.openrouter.keys,
+    groq: pairs.groq.keys,
+    nvidia: pairs.nvidia.keys,
+    gemini: pairs.gemini.keys,
+    cerebras: pairs.cerebras.keys,
+    mistral: pairs.mistral.keys,
+    local: [],
+  };
+  const keyTagsByProvider: Record<ProviderId, string[]> = {
+    openrouter: pairs.openrouter.tags,
+    groq: pairs.groq.tags,
+    nvidia: pairs.nvidia.tags,
+    gemini: pairs.gemini.tags,
+    cerebras: pairs.cerebras.tags,
+    mistral: pairs.mistral.tags,
     local: [],
   };
   const activeKeys = keysByProvider[provider];
@@ -496,10 +741,17 @@ document.getElementById('btn-save-settings')?.addEventListener('click', async ()
     apiKey: activeKeys[0] || '',
     apiKeys: activeKeys,
     keysByProvider,
+    keyTagsByProvider,
     localEndpoint: inputLocalUrl.value.trim() || 'http://localhost:11434/v1/chat/completions',
     modelId: inputModelId.value.trim() || DEFAULT_MODELS[provider],
     maxSteps: Number(inputMaxSteps.value) || 20,
+    developerMode: inputDevMode.checked,
+    voiceAutoRun: inputVoiceAutoRun.checked,
+    voiceSpeakReplies: inputVoiceSpeak.checked,
   });
+  applyDeveloperMode(inputDevMode.checked);
+  voiceAutoRun = inputVoiceAutoRun.checked;
+  voiceSpeakReplies = inputVoiceSpeak.checked;
   settingsModal.classList.add('hidden');
 });
 
@@ -523,6 +775,20 @@ document.getElementById('btn-confirm-deny')?.addEventListener('click', () => {
 // Agent events
 let lastCountdownEl: HTMLDivElement | null = null;
 let lastRunPayload: { goal: string; startUrl?: string; siteLock?: boolean; forceNavigate?: boolean } | null = null;
+
+async function runAgentTask(
+  payload: { goal: string; startUrl?: string; siteLock?: boolean; forceNavigate?: boolean },
+  statusText: string
+): Promise<void> {
+  lastRunPayload = payload;
+  setRunning(true);
+  stepLog.textContent = statusText;
+  try {
+    await api.startAgent(payload);
+  } finally {
+    setRunning(false);
+  }
+}
 
 api.onAgentStep((text) => {
   stepLog.textContent = text;
@@ -565,6 +831,15 @@ api.onAgentDone((answer) => {
   appendMessage('assistant', answer);
   setRunning(false);
   playDoneChime();
+
+  if (voiceSpeakReplies && 'speechSynthesis' in window && answer) {
+    try {
+      window.speechSynthesis.cancel();
+      window.speechSynthesis.speak(new SpeechSynthesisUtterance(answer.slice(0, 400)));
+    } catch {
+      // Ignore speech synthesis errors
+    }
+  }
 
   doneSummary.textContent = answer || 'Task completed.';
   doneModal.classList.remove('hidden');
@@ -610,18 +885,22 @@ api.onAgentError((msg) => {
 });
 
 const SLASH_COMMANDS = [
-  { cmd: '/chat', usage: '/chat <question>', desc: 'Chat directly with AI (no browser)' },
-  { cmd: '/error', usage: '/error [question]', desc: 'Analyze recent error logs' },
-  { cmd: '/test', usage: '/test [notes]', desc: 'Run Test Site QA crawl' },
-  { cmd: '/security', usage: '/security [notes]', desc: 'Run Security Audit' },
-  { cmd: '/bounty', usage: '/bounty [notes]', desc: 'Generate Bug Bounty report' },
-  { cmd: '/open', usage: '/open <url>', desc: 'Open URL in current tab' },
-  { cmd: '/tab', usage: '/tab [url]', desc: 'Open a new browser tab' },
-  { cmd: '/inspect', usage: '/inspect', desc: 'Open Chrome DevTools' },
-  { cmd: '/mcp', usage: '/mcp [headers|paths|logs] [url]', desc: 'Run local MCP tool' },
-  { cmd: '/clear', usage: '/clear', desc: 'Clear chat messages' },
-  { cmd: '/help', usage: '/help', desc: 'List all slash commands' },
+  { cmd: '/chat', usage: '/chat <question>', desc: 'Chat directly with AI (no browser)', devOnly: false },
+  { cmd: '/error', usage: '/error [question]', desc: 'Analyze recent error logs', devOnly: false },
+  { cmd: '/test', usage: '/test [notes]', desc: 'Run Test Site QA crawl', devOnly: false },
+  { cmd: '/security', usage: '/security [notes]', desc: 'Run Security Audit', devOnly: true },
+  { cmd: '/bounty', usage: '/bounty [notes]', desc: 'Generate Bug Bounty report', devOnly: true },
+  { cmd: '/open', usage: '/open <url>', desc: 'Open URL in current tab', devOnly: false },
+  { cmd: '/tab', usage: '/tab [url]', desc: 'Open a new browser tab', devOnly: false },
+  { cmd: '/inspect', usage: '/inspect', desc: 'Open Chrome DevTools', devOnly: false },
+  { cmd: '/mcp', usage: '/mcp [headers|paths|logs] [url]', desc: 'Run local MCP tool', devOnly: true },
+  { cmd: '/clear', usage: '/clear', desc: 'Clear chat messages', devOnly: false },
+  { cmd: '/help', usage: '/help', desc: 'List all slash commands', devOnly: false },
 ];
+
+function visibleSlashCommands() {
+  return SLASH_COMMANDS.filter((c) => developerMode || !c.devOnly);
+}
 
 function updateSlashMenu(): void {
   const val = goalInput.value;
@@ -630,7 +909,7 @@ function updateSlashMenu(): void {
     return;
   }
   const q = val.toLowerCase();
-  const matches = SLASH_COMMANDS.filter((c) => c.cmd.startsWith(q));
+  const matches = visibleSlashCommands().filter((c) => c.cmd.startsWith(q));
   if (matches.length === 0) {
     slashMenu.classList.add('hidden');
     return;
@@ -672,7 +951,7 @@ chatForm.addEventListener('submit', async (e) => {
 
   if (/^\/help\b/i.test(rawGoal)) {
     goalInput.value = '';
-    appendMessage('assistant', SLASH_COMMANDS.map((c) => `${c.usage} — ${c.desc}`).join('\n'));
+    appendMessage('assistant', visibleSlashCommands().map((c) => `${c.usage} — ${c.desc}`).join('\n'));
     return;
   }
   if (/^\/clear\b/i.test(rawGoal)) {
@@ -687,6 +966,11 @@ chatForm.addEventListener('submit', async (e) => {
     return;
   }
   if (/^\/mcp\b/i.test(rawGoal)) {
+    if (!developerMode) {
+      goalInput.value = '';
+      appendMessage('assistant', 'Developer / Tester tools are hidden. Turn on Developer / Tester Mode in Settings to use /mcp.');
+      return;
+    }
     const args = rawGoal.replace(/^\/mcp\s*/i, '').trim().split(/\s+/);
     const sub = (args[0] || 'logs').toLowerCase();
     const targetUrl = normalizeAndValidateUrl(args[1] || urlInput.value.trim() || '');
@@ -694,24 +978,26 @@ chatForm.addEventListener('submit', async (e) => {
 
     if (sub === 'headers' && targetUrl) {
       appendMessage('user', rawGoal);
-      setRunning(true);
-      await api.startAgent({
-        goal: `Run check_security_headers on ${targetUrl} and report the result.`,
-        startUrl: targetUrl,
-        siteLock: true,
-      });
-      setRunning(false);
+      await runAgentTask(
+        {
+          goal: `Run check_security_headers on ${targetUrl} and report the result.`,
+          startUrl: targetUrl,
+          siteLock: true,
+        },
+        'Checking security headers...'
+      );
       return;
     }
     if (sub === 'paths' && targetUrl) {
       appendMessage('user', rawGoal);
-      setRunning(true);
-      await api.startAgent({
-        goal: `Run check_exposed_paths on ${targetUrl} and report the result.`,
-        startUrl: targetUrl,
-        siteLock: true,
-      });
-      setRunning(false);
+      await runAgentTask(
+        {
+          goal: `Run check_exposed_paths on ${targetUrl} and report the result.`,
+          startUrl: targetUrl,
+          siteLock: true,
+        },
+        'Checking exposed paths...'
+      );
       return;
     }
 
@@ -752,6 +1038,11 @@ chatForm.addEventListener('submit', async (e) => {
     return;
   }
   if (/^\/bounty\b/i.test(rawGoal)) {
+    if (!developerMode) {
+      goalInput.value = '';
+      appendMessage('assistant', 'Security tools are hidden. Turn on Developer / Tester Mode in Settings to use /bounty.');
+      return;
+    }
     const fieldUrl = startUrlInput.value.trim() || urlInput.value.trim();
     const valid = normalizeAndValidateUrl(fieldUrl);
     if (!valid) {
@@ -763,21 +1054,21 @@ chatForm.addEventListener('submit', async (e) => {
     startUrlInput.value = valid;
     siteLockToggle.checked = true;
     appendMessage('user', rawGoal);
-    setRunning(true);
-    stepLog.textContent = 'Running authorized Bug Bounty assessment...';
-    await api.startAgent({
-      goal: [
-        `Authorized Bug Bounty Assessment on ${valid} (non-destructive, stay on same domain):`,
-        '1. Run check_tech_stack, check_security_headers, check_cookies, check_auth, check_dom_security, check_exposed_paths, and get_errors.',
-        notes ? `2. Scope notes: ${notes}` : '',
-        '3. Finish with {"action":"report","summary":"..."} formatted as a Bug Bounty Report: Title, Severity & CVSS, Target/Endpoint, Safe Evidence, Steps to Reproduce (non-destructive), Impact, and Remediation.',
-      ]
-        .filter(Boolean)
-        .join('\n'),
-      startUrl: valid,
-      siteLock: true,
-    });
-    setRunning(false);
+    await runAgentTask(
+      {
+        goal: [
+          `Authorized Bug Bounty Assessment on ${valid} (non-destructive, stay on same domain):`,
+          '1. Run check_tech_stack, check_security_headers, check_cookies, check_auth, check_dom_security, check_exposed_paths, and get_errors.',
+          notes ? `2. Scope notes: ${notes}` : '',
+          '3. Finish with {"action":"report","summary":"..."} formatted as a Bug Bounty Report: Title, Severity & CVSS, Target/Endpoint, Safe Evidence, Steps to Reproduce (non-destructive), Impact, and Remediation.',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        startUrl: valid,
+        siteLock: true,
+      },
+      'Running authorized Bug Bounty assessment...'
+    );
     return;
   }
 
@@ -880,13 +1171,14 @@ btnTestSite.addEventListener('click', async () => {
 
   goalInput.value = '';
   appendMessage('user', `[Test Mode] ${valid}${custom ? ` — ${custom}` : ''}`);
-  setRunning(true);
-  stepLog.textContent = 'Starting website test...';
-  await api.startAgent({ goal: testGoal, startUrl: valid, siteLock: true });
-  setRunning(false);
+  await runAgentTask({ goal: testGoal, startUrl: valid, siteLock: true }, 'Starting website test...');
 });
 
 btnExtremeTest.addEventListener('click', async () => {
+  if (!developerMode) {
+    appendMessage('assistant', 'Security tools are hidden. Turn on Developer / Tester Mode in Settings to use Security Audit.');
+    return;
+  }
   const fieldUrl = startUrlInput.value.trim() || urlInput.value.trim();
   const valid = normalizeAndValidateUrl(fieldUrl);
   if (!valid) {
@@ -912,10 +1204,7 @@ btnExtremeTest.addEventListener('click', async () => {
 
   goalInput.value = '';
   appendMessage('user', `[Extreme Security Test] ${valid}${custom ? ` — ${custom}` : ''}`);
-  setRunning(true);
-  stepLog.textContent = 'Starting extreme security & QA audit...';
-  await api.startAgent({ goal: extremeGoal, startUrl: valid, siteLock: true });
-  setRunning(false);
+  await runAgentTask({ goal: extremeGoal, startUrl: valid, siteLock: true }, 'Starting extreme security & QA audit...');
 });
 
 const paneResizer = document.getElementById('pane-resizer') as HTMLDivElement;
@@ -959,9 +1248,9 @@ window.addEventListener('resize', () => {
 
 // First-run check & restore last used link
 void (async () => {
-  const ver = await api.getVersion();
+  await api.getVersion();
   const verEl = document.getElementById('app-version');
-  if (verEl && ver) verEl.textContent = `v${ver}`;
+  if (verEl) verEl.textContent = 'v1.S.1';
   allLogs = await api.getLogs();
   renderLogs();
   const lastUrl = localStorage.getItem('cp_last_url');
@@ -969,6 +1258,9 @@ void (async () => {
     startUrlInput.value = lastUrl;
   }
   const s = await api.getSettings();
+  applyDeveloperMode(Boolean(s.developerMode));
+  voiceAutoRun = Boolean(s.voiceAutoRun);
+  voiceSpeakReplies = Boolean(s.voiceSpeakReplies);
   if (!s.apiKeys?.length && !s.apiKey) {
     await openSettings(true);
   }

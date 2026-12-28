@@ -1,4 +1,7 @@
-import { app, BrowserWindow, ipcMain, nativeImage, WebContentsView } from 'electron';
+import { app, BrowserWindow, ipcMain, nativeImage, session, WebContentsView } from 'electron';
+import { execFile } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { injectCursor } from '../agent/cdp';
 import { ErrorLogger } from '../agent/errorLogger';
@@ -85,6 +88,12 @@ function createTab(rawUrl = 'https://www.google.com', activate = true): BrowserT
 
   const wc = view.webContents;
   errorLogger.attach(wc);
+  wc.setWindowOpenHandler(({ url: openUrl }) => {
+    if (/^https?:\/\//i.test(openUrl)) {
+      createTab(openUrl, true);
+    }
+    return { action: 'deny' };
+  });
   void wc.loadURL(url).catch(() => {});
 
   wc.on('did-finish-load', () => {
@@ -134,13 +143,15 @@ function closeTab(id: number): void {
   }
 }
 
+const DISPLAY_VERSION = 'v1.S.1';
+
 function createWindow(): void {
   mainWindow = new BrowserWindow({
     width: 1400,
     height: 900,
     minWidth: 960,
     minHeight: 640,
-    title: `CursorPilot v${app.getVersion()}`,
+    title: `CursorPilot ${DISPLAY_VERSION}`,
     icon: nativeImage.createFromPath(path.join(app.getAppPath(), 'assets', 'icon.png')),
     backgroundColor: '#000000',
     webPreferences: {
@@ -165,6 +176,20 @@ function isNewerVersion(latest: string, current: string): boolean {
   return false;
 }
 
+export function shouldNotifyUpdate(
+  latestTag: string,
+  currentSemver: string,
+  currentDisplay: string
+): boolean {
+  const clean = latestTag.replace(/^v/i, '').trim();
+  if (!clean) return false;
+  if (/^\d+(?:\.\d+)*$/.test(clean)) {
+    return isNewerVersion(clean, currentSemver);
+  }
+  const curClean = currentDisplay.replace(/^v/i, '').trim().toLowerCase();
+  return clean.toLowerCase() !== curClean;
+}
+
 async function checkForUpdates(): Promise<void> {
   try {
     const res = await fetch('https://api.github.com/repos/subarnomondal/CursorPilot/releases/latest', {
@@ -174,8 +199,7 @@ async function checkForUpdates(): Promise<void> {
     if (!res.ok) return;
     const data = (await res.json()) as { tag_name?: string; html_url?: string };
     const latest = (data.tag_name || '').replace(/^v/i, '').trim();
-    const current = app.getVersion();
-    if (latest && isNewerVersion(latest, current)) {
+    if (shouldNotifyUpdate(latest, app.getVersion(), DISPLAY_VERSION)) {
       mainWindow?.webContents.send('app:update-available', {
         version: latest,
         url: data.html_url || 'https://github.com/subarnomondal/CursorPilot/releases',
@@ -187,6 +211,16 @@ async function checkForUpdates(): Promise<void> {
 }
 
 app.whenReady().then(() => {
+  session.defaultSession.setPermissionRequestHandler((wc, permission, callback, details) => {
+    const reqUrl = details.requestingUrl || wc.getURL() || '';
+    const isMainFile = Boolean(mainWindow && wc.id === mainWindow.webContents.id && reqUrl.startsWith('file://'));
+    if (permission === 'media' || permission === 'notifications') {
+      callback(isMainFile);
+      return;
+    }
+    callback(permission === 'fullscreen' || permission === 'clipboard-sanitized-write');
+  });
+
   createWindow();
   setTimeout(() => void checkForUpdates(), 3000);
 
@@ -281,6 +315,12 @@ app.whenReady().then(() => {
               pendingConfirmations.set(id, resolve);
               mainWindow?.webContents.send('agent:confirm-sensitive', { id, description });
             }),
+          getTabs: () =>
+            tabs.map((t, i) => ({
+              index: i + 1,
+              title: t.title || 'New Tab',
+              active: t.id === activeTabId,
+            })),
           onNewTab: async (url) => {
             createTab(url, true);
             await new Promise((r) => setTimeout(r, 1200));
@@ -301,6 +341,10 @@ app.whenReady().then(() => {
 
   ipcMain.handle('agent:stop', () => {
     agentRunner.stop();
+    for (const resolve of pendingConfirmations.values()) {
+      resolve(false);
+    }
+    pendingConfirmations.clear();
   });
 
   ipcMain.handle('agent:chat', async (_e, prompt: string) => {
@@ -309,6 +353,58 @@ app.whenReady().then(() => {
       throw new Error('Please add at least one API key in Settings first.');
     }
     return chatDirect(prompt, settings, errorLogger.getLogs().slice(-15));
+  });
+
+  ipcMain.handle('voice:transcribe', async (_e, audioBytes: ArrayBuffer, mimeType: string) => {
+    if (!audioBytes || audioBytes.byteLength === 0) {
+      throw new Error('No audio captured. Please try speaking again.');
+    }
+    if (audioBytes.byteLength > 20 * 1024 * 1024) {
+      throw new Error('Recording is too long (max 20 MB).');
+    }
+    const cleanMime = typeof mimeType === 'string' ? mimeType.split(';')[0] : 'audio/wav';
+    if (!cleanMime.includes('wav')) {
+      throw new Error('Expected PCM WAV audio for offline Whisper recognition.');
+    }
+
+    const roots = [
+      path.join(process.resourcesPath || '', 'whisper'),
+      path.join(app.getAppPath(), 'vendor', 'whisper'),
+    ];
+    const found = roots
+      .map((dir) => ({ exe: path.join(dir, 'whisper-cli.exe'), model: path.join(dir, 'ggml-base-q5_1.bin') }))
+      .find((p) => fs.existsSync(p.exe) && fs.existsSync(p.model));
+    if (!found) {
+      throw new Error('Local Whisper files are missing. Reinstall CursorPilot.');
+    }
+
+    const tmpWav = path.join(os.tmpdir(), `cursorpilot-voice-${Date.now()}-${Math.random().toString(36).slice(2)}.wav`);
+    try {
+      fs.writeFileSync(tmpWav, Buffer.from(audioBytes));
+      const text = await new Promise<string>((resolve, reject) => {
+        execFile(
+          found.exe,
+          [
+            '-m', found.model,
+            '-f', tmpWav,
+            '-nt',
+            '-np',
+            '-l', 'auto',
+            '--prompt', 'Browser commands: open, click, scroll, search, back, exit, stop, youtube.com, google.com.',
+          ],
+          { cwd: path.dirname(found.exe), timeout: 45000, windowsHide: true },
+          (err, stdout) => (err ? reject(err) : resolve(stdout.trim()))
+        );
+      });
+      // Strip common Whisper silence markers like [BLANK_AUDIO] or [MUSIC]
+      return text.replace(/\[(?:BLANK_AUDIO|MUSIC|SILENCE|APPLAUSE|NOISE)\]/gi, '').replace(/\s+/g, ' ').trim();
+    } finally {
+      try {
+        if (fs.existsSync(tmpWav)) fs.unlinkSync(tmpWav);
+      } catch {
+        // Ignore temp cleanup errors
+      }
+    }
   });
 
   ipcMain.handle('logs:get', () => errorLogger.getLogs());

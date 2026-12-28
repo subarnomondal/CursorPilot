@@ -1,13 +1,13 @@
 {
   "name": "cursorpilot",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "CursorPilot: Chromium browser with an AI chat sidebar and visible AI cursor",
   "author": "RIVU",
   "main": "dist/main/index.js",
   "scripts": {
     "build": "tsc && node scripts/copy-assets.js",
     "dev": "npm run build && electron .",
-    "package": "npm run build && electron-builder",
+    "package": "node scripts/fetch-whisper.js && npm run build && electron-builder",
     "mcp": "node dist/mcp/server.js"
   },
   "build": {
@@ -20,9 +20,21 @@
       "assets/**/*",
       "package.json"
     ],
+    "extraResources": [
+      {
+        "from": "vendor/whisper",
+        "to": "whisper",
+        "filter": [
+          "whisper-cli.exe",
+          "*.dll",
+          "ggml-base-q5_1.bin"
+        ]
+      }
+    ],
     "nsis": {
       "oneClick": false,
-      "license": "installer-license.txt"
+      "license": "installer-license.txt",
+      "artifactName": "CursorPilot Setup v1.S.1.${ext}"
     },
     "win": {
       "target": "nsis",
