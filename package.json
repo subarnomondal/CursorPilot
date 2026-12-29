@@ -1,8 +1,8 @@
 {
   "name": "cursorpilot",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "CursorPilot: Chromium browser with an AI chat sidebar and visible AI cursor",
-  "author": "RIVU",
+  "author": "Subarno Mondal (RIVU)",
   "main": "dist/main/index.js",
   "scripts": {
     "build": "tsc && node scripts/copy-assets.js",
@@ -13,7 +13,7 @@
   "build": {
     "appId": "com.cursorpilot.app",
     "productName": "CursorPilot",
-    "copyright": "Copyright © 2026 RIVU",
+    "copyright": "Copyright © 2026 Subarno Mondal (RIVU)",
     "afterPack": "scripts/embed-icon.js",
     "files": [
       "dist/**/*",
@@ -34,7 +34,7 @@
     "nsis": {
       "oneClick": false,
       "license": "installer-license.txt",
-      "artifactName": "CursorPilot Setup v1.S.1.${ext}"
+      "artifactName": "CursorPilot Setup v1.S.2.${ext}"
     },
     "win": {
       "target": "nsis",

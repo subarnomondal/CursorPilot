@@ -131,6 +131,25 @@ body {
   color: #ffffff;
 }
 
+.tab-running-dot {
+  position: relative;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #38bdf8;
+  flex-shrink: 0;
+}
+
+.tab-running-dot::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: #38bdf8;
+  opacity: 0.75;
+  animation: cp-ping 1.4s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
 .browser-tab-title {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -206,7 +225,9 @@ body {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex: 1;
   min-width: 0;
+  overflow: hidden;
 }
 
 @keyframes cp-ping {
@@ -237,14 +258,23 @@ body {
 
 .brand-text {
   display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 1px;
+  min-width: 0;
+}
+
+.brand-row {
+  display: flex;
   align-items: baseline;
   gap: 6px;
-  min-width: 0;
+  white-space: nowrap;
 }
 
 .brand-name {
   font-weight: 600;
   font-size: 14px;
+  line-height: 1.15;
   color: #ffffff;
 }
 
@@ -257,17 +287,23 @@ body {
 .app-version {
   font-family: 'JetBrains Mono', ui-monospace, monospace;
   font-size: 10.5px;
+  line-height: 1.15;
   color: #71717a;
 }
 
 .active-site {
   font-family: 'JetBrains Mono', ui-monospace, monospace;
-  font-size: 11px;
+  font-size: 10.5px;
+  line-height: 1.15;
   color: #89ceff;
-  max-width: 140px;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.active-site:empty {
+  display: none;
 }
 
 .header-actions {
@@ -348,6 +384,16 @@ body {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.chat-tab-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.chat-tab-pane.hidden {
+  display: none;
 }
 
 .msg {

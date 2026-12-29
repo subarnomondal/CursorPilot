@@ -3,7 +3,7 @@ import { execFile } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { injectCursor } from '../agent/cdp';
+import { injectCursor, waitIfLoading } from '../agent/cdp';
 import { ErrorLogger } from '../agent/errorLogger';
 import { AgentRunner, chatDirect } from '../agent/loop';
 import { AppSettings, loadSettings, saveSettings } from './settings';
@@ -20,14 +20,29 @@ let tabs: BrowserTab[] = [];
 let activeTabId = 0;
 let nextTabId = 1;
 
-const agentRunner = new AgentRunner();
+const runnersByTab = new Map<number, AgentRunner>();
 const errorLogger = new ErrorLogger((entry) => {
   mainWindow?.webContents.send('logs:entry', entry);
 });
-const pendingConfirmations = new Map<string, (allowed: boolean) => void>();
+const pendingConfirmations = new Map<string, { tabId: number; resolve: (allowed: boolean) => void }>();
 
 const TOP_BAR_HEIGHT = 82; // 48px URL bar + 34px tab strip
 let chatWidth = 420;
+
+function stopTabRunner(tabId: number): void {
+  const runner = runnersByTab.get(tabId);
+  if (runner) {
+    runner.stop();
+    runnersByTab.delete(tabId);
+  }
+  for (const [cid, entry] of pendingConfirmations) {
+    if (entry.tabId === tabId) {
+      entry.resolve(false);
+      pendingConfirmations.delete(cid);
+    }
+  }
+  sendTabsUpdate();
+}
 
 function getActiveTab(): BrowserTab | undefined {
   return tabs.find((t) => t.id === activeTabId) || tabs[0];
@@ -36,7 +51,13 @@ function getActiveTab(): BrowserTab | undefined {
 function sendTabsUpdate(): void {
   mainWindow?.webContents.send(
     'tabs:updated',
-    tabs.map((t) => ({ id: t.id, title: t.title || 'New Tab', url: t.url, active: t.id === activeTabId }))
+    tabs.map((t) => ({
+      id: t.id,
+      title: t.title || 'New Tab',
+      url: t.url,
+      active: t.id === activeTabId,
+      running: runnersByTab.has(t.id),
+    }))
   );
   const active = getActiveTab();
   if (active) {
@@ -80,6 +101,7 @@ function createTab(rawUrl = 'https://www.google.com', activate = true): BrowserT
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      backgroundThrottling: false,
     },
   });
 
@@ -127,6 +149,7 @@ function createTab(rawUrl = 'https://www.google.com', activate = true): BrowserT
 function closeTab(id: number): void {
   const idx = tabs.findIndex((t) => t.id === id);
   if (idx === -1) return;
+  stopTabRunner(id);
   const [removed] = tabs.splice(idx, 1);
   if (mainWindow && removed.id === activeTabId) {
     mainWindow.contentView.removeChildView(removed.view);
@@ -143,7 +166,7 @@ function closeTab(id: number): void {
   }
 }
 
-const DISPLAY_VERSION = 'v1.S.1';
+const DISPLAY_VERSION = 'v1.S.2';
 
 function createWindow(): void {
   mainWindow = new BrowserWindow({
@@ -268,18 +291,30 @@ app.whenReady().then(() => {
 
   ipcMain.handle(
     'agent:start',
-    async (_e, payload: { goal: string; startUrl?: string; siteLock?: boolean; forceNavigate?: boolean }) => {
-      const active = getActiveTab();
-      if (!active || !mainWindow) return;
+    async (_e, payload: { goal: string; startUrl?: string; siteLock?: boolean; forceNavigate?: boolean; tabId?: number }) => {
+      const initialTab = (payload.tabId ? tabs.find((t) => t.id === payload.tabId) : undefined) || getActiveTab();
+      if (!initialTab || !mainWindow) return;
+      const originTabId = initialTab.id;
+      if (runnersByTab.has(originTabId)) {
+        mainWindow.webContents.send('agent:error', {
+          tabId: originTabId,
+          message: 'A task is already running in this tab. Wait or click Stop first.',
+        });
+        return;
+      }
+
       const settings = loadSettings();
       if (settings.provider !== 'local' && !settings.apiKeys?.length && !settings.apiKey) {
-        mainWindow.webContents.send('agent:error', 'Please add at least one API key in Settings first.');
+        mainWindow.webContents.send('agent:error', {
+          tabId: originTabId,
+          message: 'Please add at least one API key in Settings first.',
+        });
         return;
       }
 
       const { goal, startUrl, siteLock, forceNavigate } = payload;
       if (startUrl) {
-        const currentUrl = active.view.webContents.getURL();
+        const currentUrl = initialTab.view.webContents.getURL();
         let sameOrigin = false;
         try {
           sameOrigin = new URL(currentUrl).origin === new URL(startUrl).origin;
@@ -289,62 +324,86 @@ app.whenReady().then(() => {
 
         if (forceNavigate || !sameOrigin) {
           try {
-            mainWindow.webContents.send('agent:step', `Opening ${startUrl}...`);
-            await active.view.webContents.loadURL(startUrl);
+            mainWindow.webContents.send('agent:step', { tabId: originTabId, text: `Opening ${startUrl}...` });
+            await initialTab.view.webContents.loadURL(startUrl);
           } catch (err) {
-            mainWindow.webContents.send(
-              'agent:error',
-              `Failed to load ${startUrl}: ${(err as Error).message || 'Navigation error'}`
-            );
+            mainWindow.webContents.send('agent:error', {
+              tabId: originTabId,
+              message: `Failed to load ${startUrl}: ${(err as Error).message || 'Navigation error'}`,
+            });
             return;
           }
         }
       }
 
-      await agentRunner.run(
-        { goal, startUrl, siteLock },
-        () => getActiveTab()!.view.webContents,
-        settings,
-        {
-          onStep: (text) => mainWindow?.webContents.send('agent:step', text),
-          onDone: (answer) => mainWindow?.webContents.send('agent:done', answer),
-          onError: (msg) => mainWindow?.webContents.send('agent:error', msg),
-          confirmSensitive: (description) =>
-            new Promise<boolean>((resolve) => {
-              const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-              pendingConfirmations.set(id, resolve);
-              mainWindow?.webContents.send('agent:confirm-sensitive', { id, description });
-            }),
-          getTabs: () =>
-            tabs.map((t, i) => ({
-              index: i + 1,
-              title: t.title || 'New Tab',
-              active: t.id === activeTabId,
-            })),
-          onNewTab: async (url) => {
-            createTab(url, true);
-            await new Promise((r) => setTimeout(r, 1200));
+      let targetTabId = originTabId;
+      const runner = new AgentRunner();
+      runnersByTab.set(originTabId, runner);
+      sendTabsUpdate();
+
+      try {
+        await runner.run(
+          { goal, startUrl, siteLock },
+          () => (tabs.find((t) => t.id === targetTabId) || initialTab).view.webContents,
+          settings,
+          {
+            onStep: (text) => mainWindow?.webContents.send('agent:step', { tabId: originTabId, text }),
+            onDone: (answer) => mainWindow?.webContents.send('agent:done', { tabId: originTabId, answer }),
+            onError: (message) => mainWindow?.webContents.send('agent:error', { tabId: originTabId, message }),
+            confirmSensitive: (description) =>
+              new Promise<boolean>((resolve) => {
+                const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+                pendingConfirmations.set(id, { tabId: originTabId, resolve });
+                const label = originTabId !== activeTabId ? `[${(initialTab.title || 'Background tab').slice(0, 22)}] ` : '';
+                mainWindow?.webContents.send('agent:confirm-sensitive', { id, description: `${label}${description}` });
+              }),
+            getTabs: () =>
+              tabs.map((t, i) => ({
+                index: i + 1,
+                title: t.title || 'New Tab',
+                active: t.id === targetTabId,
+              })),
+            onNewTab: async (url) => {
+              const show = targetTabId === activeTabId;
+              const nt = createTab(url, show);
+              targetTabId = nt.id;
+              await waitIfLoading(nt.view.webContents, 300, 3500);
+            },
+            onSwitchTab: (index) => {
+              const target = tabs[index - 1];
+              if (target) {
+                const shouldActivate = targetTabId === activeTabId;
+                targetTabId = target.id;
+                if (shouldActivate) switchTab(target.id);
+              }
+            },
+            onCloseTab: (index) => {
+              const target = index ? tabs[index - 1] : tabs.find((t) => t.id === targetTabId);
+              if (target && target.id !== originTabId) {
+                const wasCurrent = target.id === targetTabId;
+                const wasViewing = target.id === activeTabId;
+                closeTab(target.id);
+                if (wasCurrent) {
+                  targetTabId = originTabId;
+                  if (wasViewing) switchTab(originTabId);
+                }
+              }
+            },
           },
-          onSwitchTab: (index) => {
-            const target = tabs[index - 1];
-            if (target) switchTab(target.id);
-          },
-          onCloseTab: (index) => {
-            const target = index ? tabs[index - 1] : getActiveTab();
-            if (target) closeTab(target.id);
-          },
-        },
-        errorLogger
-      );
+          // ponytail: ErrorLogger.currentStep is shared across concurrent tabs; per-tab step tagging can wait if needed.
+          errorLogger
+        );
+      } finally {
+        if (runnersByTab.get(originTabId) === runner) {
+          runnersByTab.delete(originTabId);
+          sendTabsUpdate();
+        }
+      }
     }
   );
 
-  ipcMain.handle('agent:stop', () => {
-    agentRunner.stop();
-    for (const resolve of pendingConfirmations.values()) {
-      resolve(false);
-    }
-    pendingConfirmations.clear();
+  ipcMain.handle('agent:stop', (_e, tabId?: number) => {
+    stopTabRunner(tabId ?? activeTabId);
   });
 
   ipcMain.handle('agent:chat', async (_e, prompt: string) => {
@@ -414,10 +473,10 @@ app.whenReady().then(() => {
   ipcMain.handle('logs:export', (_e, format: 'json' | 'markdown' | 'html') => errorLogger.exportLogs(format));
 
   ipcMain.on('agent:confirm-response', (_e, { id, allowed }: { id: string; allowed: boolean }) => {
-    const resolve = pendingConfirmations.get(id);
-    if (resolve) {
+    const entry = pendingConfirmations.get(id);
+    if (entry) {
       pendingConfirmations.delete(id);
-      resolve(allowed);
+      entry.resolve(allowed);
     }
   });
 

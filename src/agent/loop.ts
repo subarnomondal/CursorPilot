@@ -5,8 +5,11 @@ import {
   moveCursorAndClick,
   navigateTo,
   observePage,
+  pressKey,
   scrollPage,
+  selectOption,
   typeText,
+  waitForDomSettle,
   waitForLoad,
   waitIfLoading,
 } from './cdp';
@@ -31,11 +34,15 @@ import {
 
 export type AgentAction =
   | { action: 'goto'; url: string }
+  | { action: 'back' }
   | { action: 'new_tab'; url: string }
   | { action: 'switch_tab'; index: number }
   | { action: 'close_tab'; index?: number }
+  | { action: 'save_note'; text: string }
   | { action: 'click'; id: number }
   | { action: 'type'; id: number; text: string; submit: boolean }
+  | { action: 'select'; id: number; value: string }
+  | { action: 'press_key'; key: string }
   | { action: 'scroll'; direction: 'up' | 'down' }
   | { action: 'wait' }
   | { action: 'done'; answer: string }
@@ -69,18 +76,23 @@ export interface AgentCallbacks {
 const BASE_SYSTEM_PROMPT = `You are CursorPilot, a fast web automation agent.
 Reply ONLY with one compact JSON object (no markdown, no prose):
 {"action":"goto","url":"https://..."}
+{"action":"back"}
 {"action":"new_tab","url":"https://..."}
 {"action":"switch_tab","index":1}
 {"action":"close_tab","index":2}
+{"action":"save_note","text":"fetched info"}
 {"action":"click","id":N}
 {"action":"type","id":N,"text":"...","submit":true}
+{"action":"select","id":N,"value":"option"}
+{"action":"press_key","key":"Escape"}
 {"action":"scroll","direction":"down"}
 {"action":"wait"}
 {"action":"done","answer":"..."}
 
 Rules:
 - Never repeat completed steps. Never revisit Starting URL if already past it.
-- Use exact [id] from Interactive Elements. Scroll down if target or answer is not visible yet.
+- To fetch data from another site without losing this tab: new_tab -> save_note -> close_tab -> apply Saved Notes here.
+- Use exact [id] from Interactive Elements. Use "press_key" (Escape/Space/Enter/ArrowDown) or "back" instead of guessing URLs.
 - Answer strictly from Visible Page Text on the live page (never guess from memory).
 - Reply with "done" as soon as the goal is satisfied.`;
 
@@ -136,6 +148,21 @@ export function parseAndValidateAction(raw: string): AgentAction {
         throw new Error('"goto" requires a non-empty string "url".');
       }
       return { action: 'goto', url: obj.url.trim() };
+    case 'back':
+      return { action: 'back' };
+    case 'select': {
+      const id = toInt(obj.id);
+      const val = obj.value ?? obj.option;
+      if (id === null || typeof val !== 'string' || !val.trim()) {
+        throw new Error('"select" requires integer "id" and string "value".');
+      }
+      return { action: 'select', id, value: val.trim() };
+    }
+    case 'press_key':
+      if (typeof obj.key !== 'string' || !obj.key.trim()) {
+        throw new Error('"press_key" requires string "key".');
+      }
+      return { action: 'press_key', key: obj.key.trim() };
     case 'new_tab':
       if (typeof obj.url !== 'string' || !obj.url.trim()) {
         throw new Error('"new_tab" requires a non-empty string "url".');
@@ -151,6 +178,13 @@ export function parseAndValidateAction(raw: string): AgentAction {
     case 'close_tab': {
       const idx = toInt(obj.index);
       return { action: 'close_tab', index: idx ?? undefined };
+    }
+    case 'save_note': {
+      const text = obj.text ?? obj.note ?? obj.value;
+      if (typeof text !== 'string' || !text.trim()) {
+        throw new Error('"save_note" requires non-empty string "text".');
+      }
+      return { action: 'save_note', text: text.trim().slice(0, 600) };
     }
     case 'click': {
       const id = toInt(obj.id);
@@ -264,31 +298,34 @@ async function callLLM(
   onFallback?: (msg: string) => void
 ): Promise<string> {
   const isLocal = settings.provider === 'local';
-  const keys = isLocal
+  const primaryKeys = isLocal
     ? ['local']
     : settings.apiKeys?.length
       ? settings.apiKeys
       : settings.apiKey
         ? [settings.apiKey]
         : [];
-  if (keys.length === 0) {
+  const otherProviders: ProviderId[] = isLocal
+    ? []
+    : (['openrouter', 'groq', 'nvidia', 'gemini', 'cerebras', 'mistral'] as ProviderId[]).filter(
+        (p) => p !== settings.provider && (settings.keysByProvider?.[p]?.length || 0) > 0
+      );
+  const candidateProviders: Array<{ provider: ProviderId; keys: string[] }> = [
+    ...(primaryKeys.length ? [{ provider: settings.provider, keys: primaryKeys }] : []),
+    ...otherProviders.map((p) => ({ provider: p, keys: settings.keysByProvider[p] })),
+  ];
+  if (candidateProviders.length === 0) {
     throw new Error('No API key configured. Please add at least one key in Settings.');
   }
 
-  const endpoint = isLocal
-    ? settings.localEndpoint || PROVIDER_ENDPOINTS.local
-    : PROVIDER_ENDPOINTS[settings.provider] || PROVIDER_ENDPOINTS.openrouter;
-  const fallbacks = FALLBACK_MODELS_BY_PROVIDER[settings.provider] || [];
-  let models = [settings.modelId, ...fallbacks.filter((m) => m !== settings.modelId)].filter(
-    (m) => !DEAD_MODELS.has(`${settings.provider}:${m}`)
-  );
-
   let lastError: Error | null = null;
   let sawRateLimit = false;
+  let retryWaitSec = 15;
 
   for (let round = 0; round < 2; round++) {
     if (round > 0 && sawRateLimit) {
-      for (let sec = 12; sec > 0; sec--) {
+      const waitSec = Math.max(5, Math.min(45, Math.ceil(retryWaitSec)));
+      for (let sec = waitSec; sec > 0; sec--) {
         if (signal.aborted) break;
         onFallback?.(`Rate limit (429) — retrying in ${sec}s...`);
         await sleep(1000);
@@ -296,104 +333,134 @@ async function callLLM(
       sawRateLimit = false;
     }
 
-  for (let kIdx = 0; kIdx < keys.length; kIdx++) {
-    const apiKey = keys[kIdx];
-    if (models.length === 0 && !isLocal) {
-      models = (await fetchLiveModels(endpoint, apiKey, signal)).filter(
-        (m) => !DEAD_MODELS.has(`${settings.provider}:${m}`)
-      );
-    }
-    for (let mIdx = 0; mIdx < models.length; mIdx++) {
-      const model = models[mIdx];
-      const timeoutController = new AbortController();
-      const timeout = setTimeout(() => timeoutController.abort(), 30000);
-      const combinedSignal = AbortSignal.any([signal, timeoutController.signal]);
+    for (const cand of candidateProviders) {
+      const prov = cand.provider;
+      const keys = cand.keys;
+      const provIsLocal = prov === 'local';
+      const endpoint = provIsLocal
+        ? settings.localEndpoint || PROVIDER_ENDPOINTS.local
+        : PROVIDER_ENDPOINTS[prov] || PROVIDER_ENDPOINTS.openrouter;
+      const fallbacks = FALLBACK_MODELS_BY_PROVIDER[prov] || [];
+      const seedModels =
+        prov === settings.provider
+          ? [settings.modelId, ...fallbacks.filter((m) => m !== settings.modelId)]
+          : [...fallbacks];
+      let models = seedModels.filter((m) => !DEAD_MODELS.has(`${prov}:${m}`));
+      let discoveredLive = false;
 
-      try {
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        };
-        if (settings.provider === 'openrouter') {
-          headers['HTTP-Referer'] = 'https://cursorpilot.local';
-          headers['X-Title'] = 'CursorPilot';
+      if (prov !== settings.provider) {
+        onFallback?.(`Rate limit on ${settings.provider} — switching to saved ${prov} key...`);
+      }
+
+      for (let kIdx = 0; kIdx < keys.length; kIdx++) {
+        const apiKey = keys[kIdx];
+        if (models.length === 0 && !provIsLocal) {
+          discoveredLive = true;
+          models = (await fetchLiveModels(endpoint, apiKey, signal)).filter(
+            (m) => !DEAD_MODELS.has(`${prov}:${m}`)
+          );
         }
+        for (let mIdx = 0; mIdx < models.length; mIdx++) {
+          const model = models[mIdx];
+          const timeoutController = new AbortController();
+          const timeout = setTimeout(() => timeoutController.abort(), 30000);
+          const combinedSignal = AbortSignal.any([signal, timeoutController.signal]);
 
-        const res = await fetch(endpoint, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ model, messages, temperature: 0.1 }),
-          signal: combinedSignal,
-        });
+          try {
+            const headers: Record<string, string> = {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${apiKey}`,
+            };
+            if (prov === 'openrouter') {
+              headers['HTTP-Referer'] = 'https://cursorpilot.local';
+              headers['X-Title'] = 'CursorPilot';
+            }
 
-        if (!res.ok) {
-          if (res.status === 401) {
-            if (kIdx < keys.length - 1) {
-              onFallback?.(`Key #${kIdx + 1} unauthorized (401), trying Key #${kIdx + 2}...`);
-              break;
+            const res = await fetch(endpoint, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ model, messages, temperature: 0.1 }),
+              signal: combinedSignal,
+            });
+
+            if (!res.ok) {
+              if (res.status === 401) {
+                if (kIdx < keys.length - 1) {
+                  onFallback?.(`Key #${kIdx + 1} unauthorized (401), trying Key #${kIdx + 2}...`);
+                  break;
+                }
+                lastError = new Error(`Invalid ${prov} API key (401). Please check your key in Settings.`);
+                if (prov === settings.provider && candidateProviders.length === 1) throw lastError;
+                break;
+              }
+              if (res.status === 429 || res.status === 404 || res.status === 400) {
+                lastError = new Error(`${prov} error (${res.status}) on ${model}`);
+                if (res.status === 429) {
+                  sawRateLimit = true;
+                  const ra = Number(res.headers.get('retry-after'));
+                  if (Number.isFinite(ra) && ra > 0) retryWaitSec = Math.max(retryWaitSec, ra);
+                } else {
+                  DEAD_MODELS.add(`${prov}:${model}`);
+                }
+                if (mIdx < models.length - 1) {
+                  onFallback?.(`Model ${model} returned ${res.status}, switching to ${models[mIdx + 1]}...`);
+                  if (res.status === 429) await sleep(1200);
+                  continue;
+                }
+                if (!discoveredLive && !provIsLocal) {
+                  discoveredLive = true;
+                  const liveModels = await fetchLiveModels(endpoint, apiKey, combinedSignal);
+                  const fresh = liveModels.filter((m) => !models.includes(m) && !DEAD_MODELS.has(`${prov}:${m}`));
+                  if (fresh.length > 0) {
+                    onFallback?.(`Auto-discovered available model: ${fresh[0]}...`);
+                    models.push(...fresh);
+                    continue;
+                  }
+                }
+                if (kIdx < keys.length - 1) {
+                  onFallback?.(`Key #${kIdx + 1} hit ${res.status}, rotating to Key #${kIdx + 2}...`);
+                  await sleep(800);
+                  break;
+                }
+                break;
+              }
+              const errText = await res.text().catch(() => '');
+              throw new Error(`${prov} error (${res.status}): ${errText.slice(0, 160) || res.statusText}`);
             }
-            throw new Error(`Invalid ${settings.provider} API key (401). Please check your key in Settings.`);
-          }
-          if (res.status === 429 || res.status === 404 || res.status === 400) {
-            lastError = new Error(`${settings.provider} error (${res.status}) on ${model}`);
-            if (res.status === 404 || res.status === 400) {
-              DEAD_MODELS.add(`${settings.provider}:${model}`);
-            }
-            if (mIdx < models.length - 1) {
-              onFallback?.(`Model ${model} returned ${res.status}, switching to ${models[mIdx + 1]}...`);
-              if (res.status === 429) await sleep(1200);
-              continue;
-            }
-            if (res.status === 404 || res.status === 400) {
-              const liveModels = await fetchLiveModels(endpoint, apiKey, combinedSignal);
-              const fresh = liveModels.filter((m) => !models.includes(m));
-              if (fresh.length > 0) {
-                onFallback?.(`Auto-discovered available model: ${fresh[0]}...`);
-                models.push(...fresh);
+
+            const data = (await res.json()) as {
+              choices?: Array<{ message?: { content?: string } }>;
+            };
+            const content = data.choices?.[0]?.message?.content;
+            if (!content) {
+              if (mIdx < models.length - 1) {
+                onFallback?.(`Model ${model} returned empty response, switching to ${models[mIdx + 1]}...`);
                 continue;
               }
-            }
-            if (kIdx < keys.length - 1) {
-              onFallback?.(`Key #${kIdx + 1} hit ${res.status}, rotating to Key #${kIdx + 2}...`);
-              await sleep(800);
+              lastError = new Error(`${prov} returned an empty response.`);
               break;
             }
-            if (res.status === 429) {
-              sawRateLimit = true;
-              if (round === 0) break;
-              throw new Error(`Rate limit reached (429) on ${settings.provider}. Wait a moment or add another API key in Settings.`);
+            if (prov === settings.provider) {
+              settings.modelId = model; // Cache working model for subsequent steps
             }
+            return content;
+          } catch (err) {
+            if (timeoutController.signal.aborted && !signal.aborted) {
+              lastError = new Error(`${prov} request timed out after 30s.`);
+              continue;
+            }
+            throw err;
+          } finally {
+            clearTimeout(timeout);
           }
-          const errText = await res.text().catch(() => '');
-          throw new Error(`${settings.provider} error (${res.status}): ${errText.slice(0, 160) || res.statusText}`);
         }
-
-        const data = (await res.json()) as {
-          choices?: Array<{ message?: { content?: string } }>;
-        };
-        const content = data.choices?.[0]?.message?.content;
-        if (!content) {
-          if (mIdx < models.length - 1) {
-            onFallback?.(`Model ${model} returned empty response, switching to ${models[mIdx + 1]}...`);
-            continue;
-          }
-          throw new Error(`${settings.provider} returned an empty response.`);
-        }
-        settings.modelId = model; // Cache working model for subsequent steps
-        return content;
-      } catch (err) {
-        if (timeoutController.signal.aborted && !signal.aborted) {
-          lastError = new Error(`${settings.provider} request timed out after 30s.`);
-          continue;
-        }
-        throw err;
-      } finally {
-        clearTimeout(timeout);
       }
     }
-  }
   } // end cooldown round
 
+  if (sawRateLimit) {
+    throw new Error(`Rate limit reached (429) on ${settings.provider}. Wait a moment or switch provider in Settings.`);
+  }
   throw lastError || new Error('All API keys and fallback models failed.');
 }
 
@@ -426,7 +493,7 @@ export async function chatDirect(
       {
         role: 'system',
         content:
-          'You are CursorPilot, a helpful AI assistant and web/security debugger. Answer clearly and concisely. Use the provided browser error logs when relevant.',
+          'You are CursorPilot (built by Subarno Mondal / RIVU), an autonomous AI Chromium browser with a visible cursor, parallel multi-tab tasks, cross-tab save_note, offline whisper.cpp voice control (no API key needed), QA error logging, optional Developer/Tester security audits, and a stdio MCP server. Answer clearly and concisely. Use the provided browser error logs when relevant.',
       },
       { role: 'user', content: prompt + logContext },
     ],
@@ -470,15 +537,39 @@ export class AgentRunner {
     this.abortController = new AbortController();
     const { signal } = this.abortController;
     const history: string[] = [];
-    let lastActionSig = '';
-    let lastPageSig = '';
+    const notes: string[] = [];
+    const recentPairs: string[] = [];
     let repeatHint = '';
 
     const isAuditGoal = /\b(test|audit|security|check_[a-z]+|errors|broken|accessibility|performance|responsive|cookie|header|report)\b/i.test(goal);
+    // Keep real profile values strictly local: expose only placeholder names to the LLM,
+    // substitute locally on typeText/onDone, and mask echoed values before sending prompts.
+    const profileEntries: Array<[string, string]> = settings.userProfile?.shareWithAI
+      ? ([
+          ['{{USER_NAME}}', settings.userProfile.name],
+          ['{{USER_EMAIL}}', settings.userProfile.email],
+          ['{{USER_PHONE}}', settings.userProfile.phone],
+          ['{{USER_NOTES}}', settings.userProfile.notes],
+        ] as Array<[string, string]>).filter(([, v]) => Boolean(v && v.trim()))
+      : [];
+    const resolvePlaceholders = (text: string): string =>
+      profileEntries.reduce((acc, [tok, val]) => acc.split(tok).join(val), text);
+    const maskEntries = profileEntries
+      .filter(([, v]) => v.trim().length >= 3)
+      .sort((a, b) => b[1].length - a[1].length);
+    const maskProfile = (text: string): string =>
+      maskEntries.reduce((acc, [tok, val]) => {
+        const escaped = val.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return acc.replace(new RegExp(escaped, 'gi'), tok);
+      }, text);
+    const profileLine = profileEntries.length
+      ? `User Profile placeholders (real values are filled locally and never sent to you): ${profileEntries.map(([tok]) => tok).join(', ')}`
+      : '';
     const systemPrompt = [
       BASE_SYSTEM_PROMPT,
       isAuditGoal ? QA_TOOLS_PROMPT : '',
       isAuditGoal && settings.developerMode ? SECURITY_TOOLS_PROMPT : '',
+      profileLine,
       startUrl ? `Starting URL: ${startUrl}` : '',
       allowedDomain ? `SITE LOCK: Stay on ${allowedDomain} (and subdomains). Never navigate elsewhere.` : '',
     ]
@@ -529,20 +620,24 @@ export class AgentRunner {
         const tabsLine = openTabs.length > 1
           ? `Open Tabs: ${openTabs.map((t) => `[${t.index}]${t.active ? '*' : ''} ${t.title.slice(0, 28)}`).join(' | ')}`
           : '';
-        const userPrompt = [
+        const recentHistory = history
+          .slice(-8)
+          .map((h, i, arr) => (i === arr.length - 1 ? h.slice(0, 1800) : h.slice(0, 220)));
+        const userPrompt = maskProfile([
           `Goal: ${goal}`,
           `Current Page: "${obs.title}" (${obs.url}) | Scroll: ${obs.scrollPercent}%${obs.hasMoreBelow ? ' (more content below)' : ' (end of page)'}`,
           tabsLine,
           obs.pageText ? `Visible Page Text:\n${obs.pageText}` : '',
+          notes.length ? `Saved Notes (preserved across tabs):\n${notes.map((n) => `- ${n}`).join('\n')}` : '',
           this.sessionMemory.length ? `Previous Tasks in Session:\n${this.sessionMemory.join('\n')}` : '',
-          history.length
-            ? `Completed Steps (DO NOT repeat these):\n${history.slice(-8).join('\n')}`
+          recentHistory.length
+            ? `Completed Steps (DO NOT repeat these):\n${recentHistory.join('\n')}`
             : 'Completed Steps: (none)',
           repeatHint,
           `Interactive Elements (${obs.elements.length}):\n${obs.formattedList || '(none)'}`,
         ]
           .filter(Boolean)
-          .join('\n\n');
+          .join('\n\n'));
         repeatHint = '';
 
         // 2. DECIDE (with 1 retry on invalid JSON)
@@ -567,13 +662,16 @@ export class AgentRunner {
 
         if (signal.aborted) return;
 
-        // Detect stuck/repeating actions on the same page state.
+        // Detect stuck/repeating or A->B->A->B ping-pong loops on recent page states.
         const actionSig = JSON.stringify(action);
-        if (actionSig === lastActionSig && pageSig === lastPageSig && action.action !== 'wait' && action.action !== 'scroll') {
-          repeatHint = `Note: Your previous action ${actionSig} produced no change on this page. Try a different element, scroll, or reply with "done".`;
+        const pair = `${actionSig}@${pageSig}`;
+        if (action.action !== 'wait' && action.action !== 'scroll') {
+          if (recentPairs.includes(pair)) {
+            repeatHint = `Note: You already tried ${actionSig} on this page state recently. Pick a different element, press Escape, go back, scroll, or reply with "done".`;
+          }
+          recentPairs.push(pair);
+          if (recentPairs.length > 6) recentPairs.shift();
         }
-        lastActionSig = actionSig;
-        lastPageSig = pageSig;
 
         // 3. ACT
         if (!settings.developerMode && SECURITY_ACTIONS.has(action.action)) {
@@ -582,13 +680,13 @@ export class AgentRunner {
           continue;
         }
         if (action.action === 'done') {
-          this.remember(goal, action.answer);
-          callbacks.onDone(action.answer);
+          this.remember(maskProfile(goal), maskProfile(action.answer));
+          callbacks.onDone(resolvePlaceholders(action.answer));
           return;
         }
         if (action.action === 'report') {
-          this.remember(goal, action.summary);
-          callbacks.onDone(action.summary);
+          this.remember(maskProfile(goal), maskProfile(action.summary));
+          callbacks.onDone(resolvePlaceholders(action.summary));
           return;
         }
 
@@ -693,6 +791,10 @@ export class AgentRunner {
           continue;
         }
         if (action.action === 'switch_tab') {
+          if (action.index < 1 || action.index > openTabs.length) {
+            history.push(`switch_tab ${action.index} failed: only ${openTabs.length} tab(s) open.`);
+            continue;
+          }
           callbacks.onStep(`Step ${step}: Switching to tab #${action.index}...`);
           history.push(`switch_tab ${action.index}`);
           callbacks.onSwitchTab?.(action.index);
@@ -706,6 +808,48 @@ export class AgentRunner {
           await sleep(300);
           continue;
         }
+        if (action.action === 'save_note') {
+          notes.push(action.text);
+          if (notes.length > 6) notes.shift();
+          callbacks.onStep(`Step ${step}: Saved note (${action.text.slice(0, 60)}).`);
+          history.push(`save_note "${action.text.slice(0, 80)}"`);
+          continue;
+        }
+
+        if (action.action === 'back') {
+          if (wc.navigationHistory.canGoBack()) {
+            callbacks.onStep(`Step ${step}: Going back...`);
+            wc.navigationHistory.goBack();
+            await waitIfLoading(wc, 300, 3500);
+            history.push(`back -> ${wc.isDestroyed() ? obs.url : wc.getURL()}`);
+          } else {
+            callbacks.onStep(`Step ${step}: Cannot go back further.`);
+            history.push('back (no previous page in history)');
+          }
+          continue;
+        }
+        if (action.action === 'press_key') {
+          try {
+            const sent = await pressKey(wc, action.key);
+            callbacks.onStep(`Step ${step}: Pressed ${sent}.`);
+            await sleep(250);
+            history.push(`press_key ${sent}`);
+          } catch (err) {
+            history.push(`press_key failed: ${(err as Error).message}`);
+          }
+          continue;
+        }
+        if (action.action === 'select') {
+          try {
+            const picked = await selectOption(wc, action.id, action.value);
+            callbacks.onStep(`Step ${step}: Selected "${picked}" in [${action.id}].`);
+            await sleep(250);
+            history.push(`select "${picked}" in [${action.id}]`);
+          } catch (err) {
+            history.push(`select [${action.id}] failed: ${(err as Error).message}`);
+          }
+          continue;
+        }
 
         if (action.action === 'goto') {
           if (!isAllowedUrl(action.url)) {
@@ -714,12 +858,19 @@ export class AgentRunner {
             history.push(msg);
             continue;
           }
+          const normUrl = (u: string) => u.trim().replace(/\/+$/, '').toLowerCase();
+          if (normUrl(action.url) === normUrl(obs.url)) {
+            callbacks.onStep(`Step ${step}: Already on ${obs.url}, skipping reload.`);
+            history.push(`goto ${action.url} (skipped: already on this page — choose a different action, click an element, scroll, or reply "done")`);
+            repeatHint = `Note: You are already on ${obs.url}. Do NOT call "goto" with this URL again.`;
+            continue;
+          }
           callbacks.onStep(`Step ${step}: Navigating to ${action.url}...`);
           history.push(`goto ${action.url}`);
           const loadP = waitForLoad(wc, 4000);
           await navigateTo(wc, action.url);
           await loadP;
-          await sleep(400);
+          await waitForDomSettle(wc, 1200);
           continue;
         }
 
@@ -762,6 +913,13 @@ export class AgentRunner {
           history.push(`failed to find [${action.id}]`);
           continue;
         }
+        if (pos.occludedBy) {
+          const msg = `Element [${action.id}] is covered by "${pos.occludedBy}" — press Escape, scroll, or close the overlay first.`;
+          callbacks.onStep(`Step ${step}: ${msg}`);
+          history.push(msg);
+          repeatHint = `Note: ${msg}`;
+          continue;
+        }
 
         if (action.action === 'click') {
           callbacks.onStep(`Step ${step}: Clicking ${label}...`);
@@ -775,7 +933,8 @@ export class AgentRunner {
         } else if (action.action === 'type') {
           callbacks.onStep(`Step ${step}: Typing into ${label}...`);
           await moveCursorAndClick(wc, pos.x, pos.y, pos.rect, 'Typing');
-          await typeText(wc, action.text, action.submit);
+          await sleep(40);
+          await typeText(wc, resolvePlaceholders(action.text), action.submit);
           if (action.submit) {
             await waitIfLoading(wc, 350, 3500);
           } else {

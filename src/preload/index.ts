@@ -14,6 +14,14 @@ export interface SettingsPayload {
   developerMode?: boolean;
   voiceAutoRun?: boolean;
   voiceSpeakReplies?: boolean;
+  welcomeDismissed?: boolean;
+  userProfile?: {
+    name: string;
+    email: string;
+    phone: string;
+    notes: string;
+    shareWithAI: boolean;
+  };
 }
 
 contextBridge.exposeInMainWorld('cursorPilot', {
@@ -25,7 +33,7 @@ contextBridge.exposeInMainWorld('cursorPilot', {
   newTab: (url?: string): Promise<number> => ipcRenderer.invoke('tabs:new', url),
   switchTab: (id: number): Promise<void> => ipcRenderer.invoke('tabs:switch', id),
   closeTab: (id: number): Promise<void> => ipcRenderer.invoke('tabs:close', id),
-  onTabsUpdated: (cb: (tabs: Array<{ id: number; title: string; url: string; active: boolean }>) => void) => {
+  onTabsUpdated: (cb: (tabs: Array<{ id: number; title: string; url: string; active: boolean; running?: boolean }>) => void) => {
     ipcRenderer.on('tabs:updated', (_e, tabs) => cb(tabs));
   },
   setChatWidth: (width: number) => ipcRenderer.send('layout:set-chat-width', width),
@@ -37,20 +45,20 @@ contextBridge.exposeInMainWorld('cursorPilot', {
   getVersion: (): Promise<string> => ipcRenderer.invoke('app:version'),
   saveSettings: (s: SettingsPayload): Promise<void> => ipcRenderer.invoke('settings:save', s),
 
-  startAgent: (payload: { goal: string; startUrl?: string; siteLock?: boolean; forceNavigate?: boolean }): Promise<void> =>
+  startAgent: (payload: { goal: string; startUrl?: string; siteLock?: boolean; forceNavigate?: boolean; tabId?: number }): Promise<void> =>
     ipcRenderer.invoke('agent:start', payload),
-  stopAgent: (): Promise<void> => ipcRenderer.invoke('agent:stop'),
+  stopAgent: (tabId?: number): Promise<void> => ipcRenderer.invoke('agent:stop', tabId),
   chatDirect: (prompt: string): Promise<string> => ipcRenderer.invoke('agent:chat', prompt),
   transcribeAudio: (audioBytes: ArrayBuffer, mimeType: string): Promise<string> =>
     ipcRenderer.invoke('voice:transcribe', audioBytes, mimeType),
-  onAgentStep: (cb: (text: string) => void) => {
-    ipcRenderer.on('agent:step', (_e, text: string) => cb(text));
+  onAgentStep: (cb: (ev: { tabId: number; text: string }) => void) => {
+    ipcRenderer.on('agent:step', (_e, ev: { tabId: number; text: string }) => cb(ev));
   },
-  onAgentDone: (cb: (answer: string) => void) => {
-    ipcRenderer.on('agent:done', (_e, answer: string) => cb(answer));
+  onAgentDone: (cb: (ev: { tabId: number; answer: string }) => void) => {
+    ipcRenderer.on('agent:done', (_e, ev: { tabId: number; answer: string }) => cb(ev));
   },
-  onAgentError: (cb: (msg: string) => void) => {
-    ipcRenderer.on('agent:error', (_e, msg: string) => cb(msg));
+  onAgentError: (cb: (ev: { tabId: number; message: string }) => void) => {
+    ipcRenderer.on('agent:error', (_e, ev: { tabId: number; message: string }) => cb(ev));
   },
   onConfirmSensitive: (cb: (req: { id: string; description: string }) => void) => {
     ipcRenderer.on('agent:confirm-sensitive', (_e, req: { id: string; description: string }) => cb(req));

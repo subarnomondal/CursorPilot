@@ -45,15 +45,17 @@
         <div class="brand">
           <img src="../../assets/logo-animated.svg" alt="CursorPilot" width="26" height="26" class="brand-logo" />
           <div class="brand-text">
-            <span class="brand-name">CursorPilot</span>
-            <span id="app-version" class="app-version"></span>
+            <div class="brand-row">
+              <span class="brand-name">CursorPilot</span>
+              <span id="app-version" class="app-version"></span>
+            </div>
             <span id="active-site" class="active-site"></span>
           </div>
         </div>
         <div class="header-actions">
           <button id="btn-clear" class="btn-ghost btn-xs" title="Clear chat messages" type="button">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg>
-            <span>Clear Chat</span>
+            <span>Clear</span>
           </button>
           <button id="btn-settings" class="btn-ghost btn-xs" type="button">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
@@ -151,6 +153,7 @@
         <div class="settings-tabs">
           <button id="stab-general" type="button" class="stab-btn active">General</button>
           <button id="stab-keys" type="button" class="stab-btn">API Keys</button>
+          <button id="stab-profile" type="button" class="stab-btn">Profile</button>
         </div>
       </div>
 
@@ -227,6 +230,30 @@
         </div>
       </div>
 
+      <div id="spage-profile" class="settings-page hidden">
+        <p class="hint">Optional user info — encrypted locally with OS safeStorage (just like your API keys) and never shared with the developer.</p>
+        <label>
+          Your Name
+          <input id="input-profile-name" type="text" placeholder="e.g. Alex" />
+        </label>
+        <label>
+          Email (optional)
+          <input id="input-profile-email" type="email" placeholder="you@example.com" />
+        </label>
+        <label>
+          Phone (optional)
+          <input id="input-profile-phone" type="text" placeholder="Your phone number" />
+        </label>
+        <label>
+          Notes / Preferences (optional)
+          <textarea id="input-profile-notes" rows="2" placeholder="City, preferred language, or details for filling forms..."></textarea>
+        </label>
+        <label style="flex-direction: row; align-items: center; gap: 8px; cursor: pointer;">
+          <input id="input-profile-share" type="checkbox" />
+          <span>Let AI fill forms using private placeholders (never sent to LLM)</span>
+        </label>
+      </div>
+
       <div class="modal-actions">
         <button id="btn-cancel-settings" type="button" class="btn-surface btn-sm">Cancel</button>
         <button id="btn-save-settings" type="button" class="btn-primary btn-sm">Save</button>
@@ -242,6 +269,32 @@
       <div class="modal-actions">
         <button id="btn-confirm-deny" type="button" class="btn-surface btn-sm">Deny</button>
         <button id="btn-confirm-allow" type="button" class="btn-danger btn-sm">Allow</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Welcome Popup Modal -->
+  <div id="welcome-modal" class="modal hidden">
+    <div class="modal-card">
+      <h2 id="welcome-title">Welcome to CursorPilot v1.S.2!</h2>
+      <p style="font-size: 13px; line-height: 1.45; color: #e5e1e4;">
+        I'm your AI browser assistant. Tell me what to do in plain English — or click the mic icon to speak offline (no voice key needed).
+      </p>
+      <div class="done-summary" style="font-size: 12px;">Try asking:
+- Open youtube.com and search lo-fi music
+- Summarize the page I'm looking at
+- What can you do?  (or type /help)
+
+Quick tip: Open another tab (+) to run a second task in parallel, and click Clear Chat to start fresh.</div>
+      <p id="welcome-dev-note" class="hint hidden">Developer / Tester Mode is ON — /security, /bounty, and /mcp are enabled.</p>
+      <p style="font-size: 11px; color: #a1a1aa;">Built by Subarno Mondal (RIVU) · Always review sensitive actions before allowing them.</p>
+      <label style="flex-direction: row; align-items: center; gap: 8px; cursor: pointer;">
+        <input id="chk-welcome-dismiss" type="checkbox" checked />
+        <span>Don't show again</span>
+      </label>
+      <div class="modal-actions">
+        <button id="btn-welcome-profile" type="button" class="btn-surface btn-sm">Edit Profile</button>
+        <button id="btn-welcome-start" type="button" class="btn-primary btn-sm">Get Started</button>
       </div>
     </div>
   </div>

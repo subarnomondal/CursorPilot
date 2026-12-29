@@ -20,7 +20,7 @@ interface CursorPilotAPI {
   newTab: (url?: string) => Promise<number>;
   switchTab: (id: number) => Promise<void>;
   closeTab: (id: number) => Promise<void>;
-  onTabsUpdated: (cb: (tabs: Array<{ id: number; title: string; url: string; active: boolean }>) => void) => void;
+  onTabsUpdated: (cb: (tabs: Array<{ id: number; title: string; url: string; active: boolean; running?: boolean }>) => void) => void;
   setChatWidth: (width: number) => void;
   onUrlChange: (cb: (url: string) => void) => void;
   getSettings: () => Promise<{
@@ -35,6 +35,8 @@ interface CursorPilotAPI {
     developerMode?: boolean;
     voiceAutoRun?: boolean;
     voiceSpeakReplies?: boolean;
+    welcomeDismissed?: boolean;
+    userProfile?: { name: string; email: string; phone: string; notes: string; shareWithAI: boolean };
   }>;
   saveSettings: (s: {
     provider: ProviderId;
@@ -48,14 +50,16 @@ interface CursorPilotAPI {
     developerMode?: boolean;
     voiceAutoRun?: boolean;
     voiceSpeakReplies?: boolean;
+    welcomeDismissed?: boolean;
+    userProfile?: { name: string; email: string; phone: string; notes: string; shareWithAI: boolean };
   }) => Promise<void>;
-  startAgent: (payload: { goal: string; startUrl?: string; siteLock?: boolean; forceNavigate?: boolean }) => Promise<void>;
-  stopAgent: () => Promise<void>;
+  startAgent: (payload: { goal: string; startUrl?: string; siteLock?: boolean; forceNavigate?: boolean; tabId?: number }) => Promise<void>;
+  stopAgent: (tabId?: number) => Promise<void>;
   chatDirect: (prompt: string) => Promise<string>;
   transcribeAudio: (audioBytes: ArrayBuffer, mimeType: string) => Promise<string>;
-  onAgentStep: (cb: (text: string) => void) => void;
-  onAgentDone: (cb: (answer: string) => void) => void;
-  onAgentError: (cb: (msg: string) => void) => void;
+  onAgentStep: (cb: (ev: { tabId: number; text: string }) => void) => void;
+  onAgentDone: (cb: (ev: { tabId: number; answer: string }) => void) => void;
+  onAgentError: (cb: (ev: { tabId: number; message: string }) => void) => void;
   onConfirmSensitive: (cb: (req: { id: string; description: string }) => void) => void;
   respondConfirmSensitive: (id: string, allowed: boolean) => void;
   getLogs: () => Promise<ErrorLogEntry[]>;
@@ -71,12 +75,82 @@ const api = (window as unknown as { cursorPilot: CursorPilotAPI }).cursorPilot;
 const urlInput = document.getElementById('url-input') as HTMLInputElement;
 const tabStrip = document.getElementById('tab-strip') as HTMLDivElement;
 
+type RunPayload = { goal: string; startUrl?: string; siteLock?: boolean; forceNavigate?: boolean; tabId?: number };
+interface TabChatState {
+  container: HTMLDivElement;
+  status: string;
+  running: boolean;
+  url: string;
+  lock: boolean;
+  lastCountdownEl: HTMLDivElement | null;
+  lastRunPayload: RunPayload | null;
+}
+
+let activeTabId = 1;
+const tabStates = new Map<number, TabChatState>();
+const tabTitles = new Map<number, string>();
+
+function getTabState(tabId: number): TabChatState {
+  let state = tabStates.get(tabId);
+  if (!state) {
+    const container = document.createElement('div');
+    container.className = `chat-tab-pane${tabId === activeTabId ? '' : ' hidden'}`;
+    chatMessages.appendChild(container);
+    state = { container, status: 'Ready.', running: false, url: '', lock: false, lastCountdownEl: null, lastRunPayload: null };
+    tabStates.set(tabId, state);
+  }
+  return state;
+}
+
+function syncActiveTabUi(tabChanged = true): void {
+  const active = getTabState(activeTabId);
+  for (const [id, st] of tabStates) {
+    st.container.classList.toggle('hidden', id !== activeTabId);
+  }
+  stepLog.textContent = active.status;
+  if (tabChanged) {
+    startUrlInput.value = active.url;
+    siteLockToggle.checked = active.lock;
+  }
+  setRunning(active.running);
+  chatMessages.scrollTop = chatMessages.scrollHeight;
+}
+
 api.onTabsUpdated((tabList) => {
+  const liveIds = new Set(tabList.map((t) => t.id));
+  for (const [id, st] of tabStates) {
+    if (!liveIds.has(id)) {
+      st.container.remove();
+      tabStates.delete(id);
+      tabTitles.delete(id);
+    }
+  }
+
+  let tabChanged = false;
   tabStrip.innerHTML = '';
   for (const t of tabList) {
+    tabTitles.set(t.id, t.title || 'New Tab');
+    const st = getTabState(t.id);
+    st.running = Boolean(t.running);
+    if (t.active && t.id !== activeTabId) {
+      const prev = tabStates.get(activeTabId);
+      if (prev) {
+        prev.url = startUrlInput.value;
+        prev.lock = siteLockToggle.checked;
+      }
+      activeTabId = t.id;
+      tabChanged = true;
+    }
+
     const el = document.createElement('div');
     el.className = `browser-tab${t.active ? ' active' : ''}`;
-    el.title = t.url;
+    el.title = t.running ? `${t.url} (Running AI task)` : t.url;
+
+    if (t.running) {
+      const dot = document.createElement('span');
+      dot.className = 'tab-running-dot';
+      el.appendChild(dot);
+    }
 
     const title = document.createElement('span');
     title.className = 'browser-tab-title';
@@ -96,6 +170,8 @@ api.onTabsUpdated((tabList) => {
     el.addEventListener('click', () => void api.switchTab(t.id));
     tabStrip.appendChild(el);
   }
+
+  syncActiveTabUi(tabChanged);
 
   const addBtn = document.createElement('button');
   addBtn.type = 'button';
@@ -146,14 +222,27 @@ const keyEditorTitle = document.getElementById('key-editor-title') as HTMLSpanEl
 const keyEditorLink = document.getElementById('key-editor-link') as HTMLAnchorElement;
 const stabGeneral = document.getElementById('stab-general') as HTMLButtonElement;
 const stabKeys = document.getElementById('stab-keys') as HTMLButtonElement;
+const stabProfile = document.getElementById('stab-profile') as HTMLButtonElement;
 const spageGeneral = document.getElementById('spage-general') as HTMLDivElement;
 const spageKeys = document.getElementById('spage-keys') as HTMLDivElement;
+const spageProfile = document.getElementById('spage-profile') as HTMLDivElement;
 const providerPills = document.getElementById('provider-pills') as HTMLDivElement;
 const inputModelId = document.getElementById('input-model-id') as HTMLInputElement;
 const inputMaxSteps = document.getElementById('input-max-steps') as HTMLInputElement;
 const inputDevMode = document.getElementById('input-dev-mode') as HTMLInputElement;
 const inputVoiceAutoRun = document.getElementById('input-voice-autorun') as HTMLInputElement;
 const inputVoiceSpeak = document.getElementById('input-voice-speak') as HTMLInputElement;
+const inputProfileName = document.getElementById('input-profile-name') as HTMLInputElement;
+const inputProfileEmail = document.getElementById('input-profile-email') as HTMLInputElement;
+const inputProfilePhone = document.getElementById('input-profile-phone') as HTMLInputElement;
+const inputProfileNotes = document.getElementById('input-profile-notes') as HTMLTextAreaElement;
+const inputProfileShare = document.getElementById('input-profile-share') as HTMLInputElement;
+
+const welcomeModal = document.getElementById('welcome-modal') as HTMLDivElement;
+const welcomeTitle = document.getElementById('welcome-title') as HTMLHeadingElement;
+const welcomeDevNote = document.getElementById('welcome-dev-note') as HTMLParagraphElement;
+const chkWelcomeDismiss = document.getElementById('chk-welcome-dismiss') as HTMLInputElement;
+let pendingOnboardingAfterWelcome = false;
 
 const confirmModal = document.getElementById('confirm-modal') as HTMLDivElement;
 const confirmText = document.getElementById('confirm-text') as HTMLParagraphElement;
@@ -176,12 +265,15 @@ document.getElementById('btn-done-copy')?.addEventListener('click', async () => 
   await navigator.clipboard.writeText(doneSummary.textContent || '');
 });
 
-function appendMessage(kind: 'user' | 'assistant' | 'step' | 'error', text: string): void {
+function appendMessage(kind: 'user' | 'assistant' | 'step' | 'error', text: string, tabId = activeTabId): void {
+  const st = getTabState(tabId);
   const div = document.createElement('div');
   div.className = `msg ${kind}`;
   div.textContent = text;
-  chatMessages.appendChild(div);
-  chatMessages.scrollTop = chatMessages.scrollHeight;
+  st.container.appendChild(div);
+  if (tabId === activeTabId) {
+    chatMessages.scrollTop = chatMessages.scrollHeight;
+  }
 }
 
 function setRunning(running: boolean): void {
@@ -496,9 +588,18 @@ document.getElementById('btn-use-current')?.addEventListener('click', () => {
   const current = urlInput.value.trim();
   if (current) {
     startUrlInput.value = current;
-    localStorage.setItem('cp_last_url', current);
+    getTabState(activeTabId).url = current;
     updateActiveSite(current);
   }
+});
+startUrlInput.addEventListener('input', () => {
+  getTabState(activeTabId).url = startUrlInput.value;
+  if (!startUrlInput.value.trim()) {
+    updateActiveSite(urlInput.value);
+  }
+});
+siteLockToggle.addEventListener('change', () => {
+  getTabState(activeTabId).lock = siteLockToggle.checked;
 });
 
 goalInput.addEventListener('keydown', (e) => {
@@ -516,9 +617,11 @@ urlInput.addEventListener('keydown', (e) => {
 function updateActiveSite(urlStr: string): void {
   try {
     const host = new URL(urlStr).hostname;
-    activeSiteEl.textContent = host ? `Working on: ${host}` : '';
+    activeSiteEl.textContent = host || '';
+    activeSiteEl.title = host ? `Working on: ${host}` : '';
   } catch {
     activeSiteEl.textContent = '';
+    activeSiteEl.title = '';
   }
 }
 
@@ -646,18 +749,18 @@ providerPills.addEventListener('click', (e) => {
   }
 });
 
-stabGeneral.addEventListener('click', () => {
-  stabGeneral.classList.add('active');
-  stabKeys.classList.remove('active');
-  spageGeneral.classList.remove('hidden');
-  spageKeys.classList.add('hidden');
-});
-stabKeys.addEventListener('click', () => {
-  stabKeys.classList.add('active');
-  stabGeneral.classList.remove('active');
-  spageKeys.classList.remove('hidden');
-  spageGeneral.classList.add('hidden');
-});
+function selectSettingsTab(tab: 'general' | 'keys' | 'profile'): void {
+  stabGeneral.classList.toggle('active', tab === 'general');
+  stabKeys.classList.toggle('active', tab === 'keys');
+  stabProfile.classList.toggle('active', tab === 'profile');
+  spageGeneral.classList.toggle('hidden', tab !== 'general');
+  spageKeys.classList.toggle('hidden', tab !== 'keys');
+  spageProfile.classList.toggle('hidden', tab !== 'profile');
+}
+
+stabGeneral.addEventListener('click', () => selectSettingsTab('general'));
+stabKeys.addEventListener('click', () => selectSettingsTab('keys'));
+stabProfile.addEventListener('click', () => selectSettingsTab('profile'));
 
 inputProvider.addEventListener('change', () => {
   const p = inputProvider.value as ProviderId;
@@ -665,7 +768,7 @@ inputProvider.addEventListener('change', () => {
   localUrlLabel.classList.toggle('hidden', p !== 'local');
 });
 
-async function openSettings(isOnboarding = false): Promise<void> {
+async function openSettings(isOnboarding = false, initialTab: 'general' | 'keys' | 'profile' = 'general'): Promise<void> {
   const s = await api.getSettings();
   inputProvider.value = s.provider || 'openrouter';
   localUrlLabel.classList.toggle('hidden', inputProvider.value !== 'local');
@@ -688,14 +791,50 @@ async function openSettings(isOnboarding = false): Promise<void> {
   inputDevMode.checked = Boolean(s.developerMode);
   inputVoiceAutoRun.checked = Boolean(s.voiceAutoRun);
   inputVoiceSpeak.checked = Boolean(s.voiceSpeakReplies);
+  inputProfileName.value = s.userProfile?.name || '';
+  inputProfileEmail.value = s.userProfile?.email || '';
+  inputProfilePhone.value = s.userProfile?.phone || '';
+  inputProfileNotes.value = s.userProfile?.notes || '';
+  inputProfileShare.checked = Boolean(s.userProfile?.shareWithAI);
+  selectSettingsTab(initialTab);
   onboardingHint.classList.toggle('hidden', !isOnboarding);
   settingsModal.classList.remove('hidden');
 }
 
-document.getElementById('btn-clear')?.addEventListener('click', () => {
-  chatMessages.innerHTML = '';
+async function dismissWelcome(openProfile: boolean): Promise<void> {
+  welcomeModal.classList.add('hidden');
+  if (chkWelcomeDismiss.checked) {
+    const s = await api.getSettings();
+    await api.saveSettings({ ...s, welcomeDismissed: true });
+  }
+  const needOnboarding = pendingOnboardingAfterWelcome;
+  pendingOnboardingAfterWelcome = false;
+  if (openProfile) {
+    await openSettings(needOnboarding, 'profile');
+  } else if (needOnboarding) {
+    await openSettings(true, 'keys');
+  }
+}
+
+document.getElementById('btn-welcome-start')?.addEventListener('click', () => void dismissWelcome(false));
+document.getElementById('btn-welcome-profile')?.addEventListener('click', () => void dismissWelcome(true));
+
+function clearChatAndLink(): void {
+  const st = getTabState(activeTabId);
+  st.container.innerHTML = '';
+  st.status = 'Ready.';
+  st.lastCountdownEl = null;
+  st.lastRunPayload = null;
+  st.url = '';
+  st.lock = false;
   stepLog.textContent = 'Ready.';
-});
+  startUrlInput.value = '';
+  siteLockToggle.checked = false;
+  localStorage.removeItem('cp_last_url');
+  updateActiveSite(urlInput.value);
+}
+
+document.getElementById('btn-clear')?.addEventListener('click', clearChatAndLink);
 document.getElementById('btn-settings')?.addEventListener('click', () => void openSettings(false));
 document.getElementById('btn-cancel-settings')?.addEventListener('click', () => {
   settingsModal.classList.add('hidden');
@@ -748,6 +887,13 @@ document.getElementById('btn-save-settings')?.addEventListener('click', async ()
     developerMode: inputDevMode.checked,
     voiceAutoRun: inputVoiceAutoRun.checked,
     voiceSpeakReplies: inputVoiceSpeak.checked,
+    userProfile: {
+      name: inputProfileName.value.trim(),
+      email: inputProfileEmail.value.trim(),
+      phone: inputProfilePhone.value.trim(),
+      notes: inputProfileNotes.value.trim(),
+      shareWithAI: inputProfileShare.checked,
+    },
   });
   applyDeveloperMode(inputDevMode.checked);
   voiceAutoRun = inputVoiceAutoRun.checked;
@@ -772,38 +918,42 @@ document.getElementById('btn-confirm-deny')?.addEventListener('click', () => {
   confirmModal.classList.add('hidden');
 });
 
-// Agent events
-let lastCountdownEl: HTMLDivElement | null = null;
-let lastRunPayload: { goal: string; startUrl?: string; siteLock?: boolean; forceNavigate?: boolean } | null = null;
-
-async function runAgentTask(
-  payload: { goal: string; startUrl?: string; siteLock?: boolean; forceNavigate?: boolean },
-  statusText: string
-): Promise<void> {
-  lastRunPayload = payload;
-  setRunning(true);
-  stepLog.textContent = statusText;
+// Agent events (routed per tab so multiple tabs run independently in parallel)
+async function runAgentTask(payload: RunPayload, statusText: string): Promise<void> {
+  const tabId = payload.tabId ?? activeTabId;
+  const pinned: RunPayload = { ...payload, tabId };
+  const st = getTabState(tabId);
+  st.lastRunPayload = pinned;
+  st.running = true;
+  st.status = statusText;
+  if (tabId === activeTabId) {
+    setRunning(true);
+    stepLog.textContent = statusText;
+  }
   try {
-    await api.startAgent(payload);
+    await api.startAgent(pinned);
   } finally {
-    setRunning(false);
+    st.running = false;
+    if (tabId === activeTabId) setRunning(false);
   }
 }
 
-api.onAgentStep((text) => {
-  stepLog.textContent = text;
+api.onAgentStep(({ tabId, text }) => {
+  const st = getTabState(tabId);
+  st.status = text;
+  if (tabId === activeTabId) stepLog.textContent = text;
   if (/^Rate limit \(429\) — retrying in \d+s/.test(text)) {
-    if (!lastCountdownEl) {
-      lastCountdownEl = document.createElement('div');
-      lastCountdownEl.className = 'msg step';
-      chatMessages.appendChild(lastCountdownEl);
+    if (!st.lastCountdownEl) {
+      st.lastCountdownEl = document.createElement('div');
+      st.lastCountdownEl.className = 'msg step';
+      st.container.appendChild(st.lastCountdownEl);
     }
-    lastCountdownEl.textContent = text;
-    chatMessages.scrollTop = chatMessages.scrollHeight;
+    st.lastCountdownEl.textContent = text;
+    if (tabId === activeTabId) chatMessages.scrollTop = chatMessages.scrollHeight;
     return;
   }
-  lastCountdownEl = null;
-  appendMessage('step', text);
+  st.lastCountdownEl = null;
+  appendMessage('step', text, tabId);
 });
 function playDoneChime(): void {
   try {
@@ -826,10 +976,11 @@ function playDoneChime(): void {
   }
 }
 
-api.onAgentDone((answer) => {
-  stepLog.textContent = 'Done.';
-  appendMessage('assistant', answer);
-  setRunning(false);
+api.onAgentDone(({ tabId, answer }) => {
+  const st = getTabState(tabId);
+  st.status = 'Done.';
+  st.running = false;
+  appendMessage('assistant', answer, tabId);
   playDoneChime();
 
   if (voiceSpeakReplies && 'speechSynthesis' in window && answer) {
@@ -841,47 +992,55 @@ api.onAgentDone((answer) => {
     }
   }
 
-  doneSummary.textContent = answer || 'Task completed.';
-  doneModal.classList.remove('hidden');
+  if (tabId === activeTabId) {
+    stepLog.textContent = 'Done.';
+    setRunning(false);
+    doneSummary.textContent = answer || 'Task completed.';
+    doneModal.classList.remove('hidden');
+  }
 
-  if (!document.hasFocus() && 'Notification' in window && Notification.permission !== 'denied') {
+  if ((tabId !== activeTabId || !document.hasFocus()) && 'Notification' in window && Notification.permission !== 'denied') {
+    const tabTitle = tabTitles.get(tabId) || 'Background tab';
+    const noteTitle = tabId !== activeTabId ? `CursorPilot — ${tabTitle} Done` : 'CursorPilot — Task Complete';
     if (Notification.permission === 'granted') {
-      new Notification('CursorPilot — Task Complete', { body: answer.slice(0, 140) });
+      new Notification(noteTitle, { body: answer.slice(0, 140) });
     } else {
       void Notification.requestPermission().then((perm) => {
         if (perm === 'granted') {
-          new Notification('CursorPilot — Task Complete', { body: answer.slice(0, 140) });
+          new Notification(noteTitle, { body: answer.slice(0, 140) });
         }
       });
     }
   }
 });
-api.onAgentError((msg) => {
-  lastCountdownEl = null;
-  stepLog.textContent = 'Error.';
+api.onAgentError(({ tabId, message }) => {
+  const st = getTabState(tabId);
+  st.lastCountdownEl = null;
+  st.status = 'Error.';
+  st.running = false;
+  if (tabId === activeTabId) {
+    stepLog.textContent = 'Error.';
+    setRunning(false);
+  }
   const div = document.createElement('div');
   div.className = 'msg error';
-  div.textContent = msg;
-  if (lastRunPayload) {
+  div.textContent = message;
+  if (st.lastRunPayload) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'btn-surface btn-xs';
     btn.style.marginTop = '6px';
     btn.style.display = 'block';
     btn.textContent = 'Continue';
-    const payload = lastRunPayload;
-    btn.addEventListener('click', async () => {
+    const payload = st.lastRunPayload;
+    btn.addEventListener('click', () => {
       btn.disabled = true;
-      setRunning(true);
-      stepLog.textContent = 'Continuing...';
-      await api.startAgent({ ...payload, forceNavigate: false });
-      setRunning(false);
+      void runAgentTask({ ...payload, tabId, forceNavigate: false }, 'Continuing...');
     });
     div.appendChild(btn);
   }
-  chatMessages.appendChild(div);
-  chatMessages.scrollTop = chatMessages.scrollHeight;
-  setRunning(false);
+  st.container.appendChild(div);
+  if (tabId === activeTabId) chatMessages.scrollTop = chatMessages.scrollHeight;
 });
 
 const SLASH_COMMANDS = [
@@ -895,8 +1054,48 @@ const SLASH_COMMANDS = [
   { cmd: '/inspect', usage: '/inspect', desc: 'Open Chrome DevTools', devOnly: false },
   { cmd: '/mcp', usage: '/mcp [headers|paths|logs] [url]', desc: 'Run local MCP tool', devOnly: true },
   { cmd: '/clear', usage: '/clear', desc: 'Clear chat messages', devOnly: false },
+  { cmd: '/faq', usage: '/faq', desc: 'Show what CursorPilot can do', devOnly: false },
   { cmd: '/help', usage: '/help', desc: 'List all slash commands', devOnly: false },
 ];
+
+function answerBuiltInFaq(raw: string): string | null {
+  const q = raw.trim();
+  const hasUrl = /(?:https?:\/\/|www\.|[a-z0-9-]+\.(?:com|org|net|io|dev|ai|in)\b)/i.test(q);
+  if (hasUrl && !/^\/faq\b/i.test(q)) return null;
+
+  const caps = [
+    'CursorPilot can:',
+    '- Browse & act: open websites, search, read pages, click (including Shadow DOM/iframes), fill forms, select dropdowns, press keys, and go back/forward.',
+    '- Multi-tab tasks: run 2+ tabs simultaneously, or open a second tab, save_note, close it, and apply that info back in Tab 1.',
+    '- Offline voice: click the mic icon (bundled local whisper.cpp — no API key or internet needed).',
+    '- QA & debugging: Test Site crawls your site/localhost for errors, broken links, images, accessibility, performance, and exports reports.',
+    developerMode
+      ? '- Developer / Tester Mode: Security Audit, /security, /bounty, and /mcp are enabled.'
+      : '- Security tools: hidden for regular users (turn on Developer / Tester Mode in Settings → General).',
+    '- Direct chat: /chat <question> or /error to explain browser logs.',
+    'Limits: does not solve CAPTCHAs, read cross-origin iframes, or click canvas-only UIs.',
+  ].join('\n');
+
+  if (/^\/faq\b/i.test(q) || /^(what\s+(can|tasks?\s+can|do)\s+(you|this\s+app|cursorpilot)\s+do|what\s+are\s+your\s+features)\??$/i.test(q)) {
+    return caps;
+  }
+  if (/^(who\s+(made|built|created|developed)\s+(you|this|cursorpilot))\??$/i.test(q)) {
+    return 'CursorPilot was built by Subarno Mondal (RIVU) — https://github.com/subarnomondal | https://subarno-portfolio.vercel.app';
+  }
+  if (/^(does\s+voice\s+need|is\s+voice\s+free|how\s+(do\s+i|to)\s+use\s+voice)\b/i.test(q)) {
+    return 'Voice control is free and 100% offline using bundled whisper.cpp (no API key needed). Click the mic icon beside Run, speak, then click stop (or press Esc).';
+  }
+  if (/^(is\s+(this|cursorpilot)\s+free|do\s+i\s+need\s+(a\s+)?paid\s+key)\??$/i.test(q)) {
+    return 'Yes, CursorPilot is free. Use free-tier keys from OpenRouter, Groq, NVIDIA NIM, Gemini, Cerebras, or Mistral — or no key at all with Ollama / LM Studio (Local LLM).';
+  }
+  if (/^(will\s+uninstalling|where\s+are\s+my\s+api\s+keys|do\s+my\s+keys\s+get\s+deleted)\b/i.test(q)) {
+    return 'Your API keys are encrypted locally in %APPDATA%\\CursorPilot via OS safeStorage and stay intact across updates and uninstalls unless you delete that folder manually.';
+  }
+  if (/^(where\s+is\s+security|how\s+to\s+enable\s+(dev|developer|security))\b/i.test(q)) {
+    return 'Open Settings → General and check "Developer / Tester Mode" to show Security Audit, /security, /bounty, and /mcp.';
+  }
+  return null;
+}
 
 function visibleSlashCommands() {
   return SLASH_COMMANDS.filter((c) => developerMode || !c.devOnly);
@@ -954,10 +1153,17 @@ chatForm.addEventListener('submit', async (e) => {
     appendMessage('assistant', visibleSlashCommands().map((c) => `${c.usage} — ${c.desc}`).join('\n'));
     return;
   }
+  const faqReply = answerBuiltInFaq(rawGoal);
+  if (faqReply) {
+    goalInput.value = '';
+    appendMessage('user', rawGoal);
+    appendMessage('assistant', faqReply);
+    stepLog.textContent = 'Ready.';
+    return;
+  }
   if (/^\/clear\b/i.test(rawGoal)) {
     goalInput.value = '';
-    chatMessages.innerHTML = '';
-    stepLog.textContent = 'Ready.';
+    clearChatAndLink();
     return;
   }
   if (/^\/inspect\b/i.test(rawGoal)) {
@@ -1099,50 +1305,52 @@ chatForm.addEventListener('submit', async (e) => {
   let goal = rawGoal;
 
   const fieldUrl = startUrlInput.value.trim();
-  if (fieldUrl) {
+  const urlMatch = rawGoal.match(
+    /(?:^|[\s("'])((?:https?:\/\/|www\.)[^\s]+|(?:[a-z0-9-]+\.)+(?:com|org|net|io|dev|ai|co|in|gov|edu|app|me|xyz|tv|gg|info|biz|uk|us|de|fr|jp|ly|so)(?:\/[^\s]*)?)/i
+  );
+  if (urlMatch && (!fieldUrl || !siteLockToggle.checked)) {
+    const cleanedUrl = urlMatch[1].replace(/[.,;:!?)]+$/, '');
+    const valid = normalizeAndValidateUrl(cleanedUrl);
+    if (!valid) {
+      appendMessage('error', `Invalid URL in message: "${urlMatch[1]}".`);
+      return;
+    }
+    startUrl = valid;
+    forceNavigate = true;
+    startUrlInput.value = valid;
+    goal = rawGoal.replace(urlMatch[1], '').replace(/\s+/g, ' ').trim() || `Explore ${valid}`;
+  } else if (fieldUrl) {
     const valid = normalizeAndValidateUrl(fieldUrl);
     if (!valid) {
       appendMessage('error', `Invalid website link: "${fieldUrl}". Please enter a valid URL like https://example.com.`);
       return;
     }
     startUrl = valid;
-  } else {
-    const urlMatch = rawGoal.match(/\b((?:https?:\/\/|www\.)[^\s]+)/i);
-    if (urlMatch) {
-      const cleanedUrl = urlMatch[1].replace(/[.,;:!?)]+$/, '');
-      const valid = normalizeAndValidateUrl(cleanedUrl);
-      if (!valid) {
-        appendMessage('error', `Invalid URL in message: "${urlMatch[1]}".`);
-        return;
-      }
-      startUrl = valid;
-      forceNavigate = true;
-      startUrlInput.value = valid;
-      goal = rawGoal.replace(urlMatch[0], '').replace(/\s+/g, ' ').trim() || `Explore ${valid}`;
-    }
   }
 
   if (startUrl) {
-    localStorage.setItem('cp_last_url', startUrl);
+    getTabState(activeTabId).url = startUrl;
     updateActiveSite(startUrl);
   }
 
   goalInput.value = '';
-  appendMessage('user', rawGoal);
-  setRunning(true);
-  stepLog.textContent = 'Starting...';
-  lastRunPayload = {
-    goal,
-    startUrl,
-    siteLock: siteLockToggle.checked,
-    forceNavigate,
-  };
-  await api.startAgent(lastRunPayload);
-  setRunning(false);
+  appendMessage('user', rawGoal, activeTabId);
+  await runAgentTask(
+    {
+      goal,
+      startUrl,
+      siteLock: siteLockToggle.checked,
+      forceNavigate,
+      tabId: activeTabId,
+    },
+    'Starting...'
+  );
 });
 
 btnStop.addEventListener('click', () => {
-  void api.stopAgent();
+  const st = getTabState(activeTabId);
+  st.running = false;
+  void api.stopAgent(activeTabId);
   setRunning(false);
 });
 
@@ -1155,7 +1363,6 @@ btnTestSite.addEventListener('click', async () => {
   }
   startUrlInput.value = valid;
   siteLockToggle.checked = true;
-  localStorage.setItem('cp_last_url', valid);
   updateActiveSite(valid);
 
   const custom = goalInput.value.trim();
@@ -1187,7 +1394,6 @@ btnExtremeTest.addEventListener('click', async () => {
   }
   startUrlInput.value = valid;
   siteLockToggle.checked = true;
-  localStorage.setItem('cp_last_url', valid);
   updateActiveSite(valid);
 
   const custom = goalInput.value.trim();
@@ -1250,18 +1456,22 @@ window.addEventListener('resize', () => {
 void (async () => {
   await api.getVersion();
   const verEl = document.getElementById('app-version');
-  if (verEl) verEl.textContent = 'v1.S.1';
+  if (verEl) verEl.textContent = 'v1.S.2';
   allLogs = await api.getLogs();
   renderLogs();
-  const lastUrl = localStorage.getItem('cp_last_url');
-  if (lastUrl) {
-    startUrlInput.value = lastUrl;
-  }
+  localStorage.removeItem('cp_last_url');
   const s = await api.getSettings();
   applyDeveloperMode(Boolean(s.developerMode));
   voiceAutoRun = Boolean(s.voiceAutoRun);
   voiceSpeakReplies = Boolean(s.voiceSpeakReplies);
-  if (!s.apiKeys?.length && !s.apiKey) {
-    await openSettings(true);
+  const needsKey = !s.apiKeys?.length && !s.apiKey;
+  if (!s.welcomeDismissed) {
+    const userName = s.userProfile?.name?.trim();
+    welcomeTitle.textContent = userName ? `Welcome back, ${userName}!` : 'Welcome to CursorPilot v1.S.2!';
+    welcomeDevNote.classList.toggle('hidden', !s.developerMode);
+    pendingOnboardingAfterWelcome = needsKey;
+    welcomeModal.classList.remove('hidden');
+  } else if (needsKey) {
+    await openSettings(true, 'keys');
   }
 })();

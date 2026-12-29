@@ -83,17 +83,53 @@ export async function observePage(wc: WebContents): Promise<PageObservation> {
       '[contenteditable="true"]'
     ].join(',');
 
-    document.querySelectorAll('[data-cp-id]').forEach((n) => n.removeAttribute('data-cp-id'));
-    const allNodes = Array.from(document.querySelectorAll(selector));
+    // Store element refs + iframe chain in memory so Shadow DOM and same-origin iframes stay clickable without mutating the DOM.
+    const cpEls = new Map();
+    window.__cpEls = cpEls;
+    const seen = new Set();
+    const collected = [];
+
+    const walkRoot = (root, frameChain, offsetX, offsetY, depth) => {
+      if (!root || depth > 4 || collected.length > 400) return;
+      const win = root.ownerDocument ? root.ownerDocument.defaultView : window;
+      const doc = root.ownerDocument || root;
+      let matches = [];
+      try { matches = root.querySelectorAll(selector); } catch {}
+      for (const el of matches) {
+        if (seen.has(el)) continue;
+        seen.add(el);
+        collected.push({ el, frameChain, doc, win, offsetX, offsetY });
+      }
+      let all = [];
+      try { all = root.querySelectorAll('*'); } catch {}
+      for (const el of all) {
+        if (el.shadowRoot) {
+          walkRoot(el.shadowRoot, frameChain, offsetX, offsetY, depth + 1);
+        }
+        if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+          try {
+            const subDoc = el.contentDocument;
+            if (subDoc && subDoc.documentElement) {
+              const fr = el.getBoundingClientRect();
+              if (fr.width >= 20 && fr.height >= 20) {
+                walkRoot(subDoc, frameChain.concat(el), offsetX + fr.left, offsetY + fr.top, depth + 1);
+              }
+            }
+          } catch {}
+        }
+      }
+    };
+    walkRoot(document, [], 0, 0, 0);
 
     // Prioritize elements inside the current viewport, then near-viewport elements.
     const inView = [];
     const nearView = [];
-    for (const el of allNodes) {
-      if (el.id === '__cursorpilot_root' || el.closest('#__cursorpilot_root')) continue;
+    for (const item of collected) {
+      const { el, win, offsetX, offsetY } = item;
+      if (el.id === '__cursorpilot_root' || (el.closest && el.closest('#__cursorpilot_root'))) continue;
       if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
       const rect = el.getBoundingClientRect();
-      const style = window.getComputedStyle(el);
+      const style = (win || window).getComputedStyle(el);
       if (
         rect.width < 2 ||
         rect.height < 2 ||
@@ -104,10 +140,14 @@ export async function observePage(wc: WebContents): Promise<PageObservation> {
       ) {
         continue;
       }
-      if (rect.bottom > 0 && rect.top < window.innerHeight && rect.right > 0 && rect.left < window.innerWidth) {
-        inView.push(el);
-      } else if (rect.bottom >= -200 && rect.top <= window.innerHeight + 900) {
-        nearView.push(el);
+      const top = rect.top + offsetY;
+      const bottom = rect.bottom + offsetY;
+      const left = rect.left + offsetX;
+      const right = rect.right + offsetX;
+      if (bottom > 0 && top < window.innerHeight && right > 0 && left < window.innerWidth) {
+        inView.push(item);
+      } else if (bottom >= -200 && top <= window.innerHeight + 900) {
+        nearView.push(item);
       }
     }
 
@@ -115,23 +155,25 @@ export async function observePage(wc: WebContents): Promise<PageObservation> {
     const elements = [];
     let nextId = 1;
 
-    const getLabel = (el) => {
+    const getLabel = (el, doc) => {
       const direct = el.getAttribute('aria-label');
       if (direct) return direct;
       const labelledBy = el.getAttribute('aria-labelledby');
       if (labelledBy) {
+        const root = el.getRootNode && el.getRootNode().getElementById ? el.getRootNode() : doc;
         const txt = labelledBy
           .split(/\\s+/)
-          .map((id) => document.getElementById(id)?.textContent || '')
+          .map((id) => root.getElementById(id)?.textContent || '')
           .join(' ')
           .trim();
         if (txt) return txt;
       }
       if (el.id) {
-        const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+        const root = el.getRootNode && el.getRootNode().querySelector ? el.getRootNode() : doc;
+        const lbl = root.querySelector('label[for="' + CSS.escape(el.id) + '"]');
         if (lbl && lbl.textContent) return lbl.textContent;
       }
-      const wrapLbl = el.closest('label');
+      const wrapLbl = el.closest ? el.closest('label') : null;
       if (wrapLbl && wrapLbl.textContent) return wrapLbl.textContent;
       const alt = el.querySelector('img[alt]')?.getAttribute('alt');
       return (
@@ -145,15 +187,16 @@ export async function observePage(wc: WebContents): Promise<PageObservation> {
       );
     };
 
-    for (const el of candidates) {
+    for (const item of candidates) {
+      const { el, frameChain, doc } = item;
       const id = nextId++;
-      el.setAttribute('data-cp-id', String(id));
+      cpEls.set(id, { el, frameChain });
 
       const tag = el.tagName.toLowerCase();
       const inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
       const role = el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'input' ? ('input:' + inputType) : tag);
 
-      const name = String(getLabel(el)).replace(/\\s+/g, ' ').trim().slice(0, 55);
+      const name = String(getLabel(el, doc)).replace(/\\s+/g, ' ').trim().slice(0, 55);
 
       let value = '';
       if (tag === 'select') {
@@ -174,7 +217,8 @@ export async function observePage(wc: WebContents): Promise<PageObservation> {
       const rawHref = tag === 'a' ? (el.getAttribute('href') || '') : '';
       const href = rawHref && !rawHref.startsWith('javascript:') ? rawHref.slice(0, 45) : '';
 
-      const formHasPassword = !!(el.closest('form') && el.closest('form').querySelector('input[type="password"]'));
+      const form = el.closest ? el.closest('form') : null;
+      const formHasPassword = !!(form && form.querySelector('input[type="password"]'));
       const sensitiveText = /\\b(pay|checkout|purchase|buy now|place order|delete|remove account|close account|transfer)\\b/i;
       const sensitive =
         inputType === 'password' ||
@@ -243,38 +287,77 @@ export async function observePage(wc: WebContents): Promise<PageObservation> {
   };
 }
 
-export async function getElementCenter(
-  wc: WebContents,
-  id: number
-): Promise<{ x: number; y: number; rect: { left: number; top: number; width: number; height: number } } | null> {
+export interface ElementCenter {
+  x: number;
+  y: number;
+  rect: { left: number; top: number; width: number; height: number };
+  occludedBy?: string;
+}
+
+export async function getElementCenter(wc: WebContents, id: number): Promise<ElementCenter | null> {
   const script = `(() => {
-    const el = document.querySelector('[data-cp-id="${id}"]');
-    if (!el) return null;
-    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' });
+    const entry = window.__cpEls && window.__cpEls.get(${id});
+    if (!entry || !entry.el || !entry.el.isConnected) return null;
+    for (const f of entry.frameChain) {
+      if (f && f.isConnected) f.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'auto' });
+    }
+    entry.el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'auto' });
     return true;
   })()`;
   const found = await evalInPage<boolean | null>(wc, script);
   if (!found) return null;
 
   const rectScript = `(() => {
-    const el = document.querySelector('[data-cp-id="${id}"]');
-    if (!el) return null;
+    const entry = window.__cpEls && window.__cpEls.get(${id});
+    if (!entry || !entry.el || !entry.el.isConnected) return null;
+    const el = entry.el;
     const r = el.getBoundingClientRect();
-    const x = Math.max(1, Math.min(window.innerWidth - 2, r.left + r.width / 2));
-    const y = Math.max(1, Math.min(window.innerHeight - 2, r.top + r.height / 2));
+    let offsetX = 0;
+    let offsetY = 0;
+    for (const f of entry.frameChain) {
+      if (!f || !f.isConnected) return null;
+      const fr = f.getBoundingClientRect();
+      offsetX += fr.left;
+      offsetY += fr.top;
+    }
+    const left = r.left + offsetX;
+    const top = r.top + offsetY;
+    const x = Math.max(1, Math.min(window.innerWidth - 2, left + r.width / 2));
+    const y = Math.max(1, Math.min(window.innerHeight - 2, top + r.height / 2));
+
+    // Check occlusion via elementFromPoint inside the element's own document/shadow root.
+    let occludedBy = '';
+    try {
+      const rootNode = el.getRootNode ? el.getRootNode() : el.ownerDocument;
+      const doc = el.ownerDocument || document;
+      const win = doc.defaultView || window;
+      const lx = Math.max(1, Math.min(win.innerWidth - 2, r.left + r.width / 2));
+      const ly = Math.max(1, Math.min(win.innerHeight - 2, r.top + r.height / 2));
+      const hit = rootNode && rootNode.elementFromPoint ? rootNode.elementFromPoint(lx, ly) : doc.elementFromPoint(lx, ly);
+      if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
+        const elCtl = el.closest ? el.closest('button,a,label') : null;
+        const hitCtl = hit.closest ? hit.closest('button,a,label') : null;
+        const isRootOverlay = hit.id === '__cursorpilot_root' || (hit.closest && hit.closest('#__cursorpilot_root'));
+        if (!isRootOverlay && !(elCtl && elCtl === hitCtl)) {
+          const desc = (hit.getAttribute && (hit.getAttribute('aria-label') || hit.id)) || hit.innerText || '';
+          occludedBy = (hit.tagName.toLowerCase() + ' ' + String(desc).replace(/\\s+/g, ' ').trim()).trim().slice(0, 40);
+        }
+      }
+    } catch {}
+
     return {
       x,
       y,
-      rect: { left: r.left, top: r.top, width: r.width, height: r.height }
+      rect: { left, top, width: r.width, height: r.height },
+      occludedBy: occludedBy || undefined
     };
   })()`;
 
-  // Wait until smooth scroll settles (max ~640ms), or return early if already still.
-  type CenterPos = { x: number; y: number; rect: { left: number; top: number; width: number; height: number } };
-  let prev: CenterPos | null = null;
-  for (let i = 0; i < 6; i++) {
-    await sleep(i === 0 ? 80 : 110);
-    const cur: CenterPos | null = await evalInPage<CenterPos | null>(wc, rectScript);
+  // Re-sample once after short settle in case layout shifted on scroll.
+  let prev: ElementCenter | null = null;
+  for (let i = 0; i < 4; i++) {
+    await sleep(i === 0 ? 40 : 80);
+    const cur: ElementCenter | null = await evalInPage<ElementCenter | null>(wc, rectScript);
     if (!cur) return null;
     if (prev && Math.abs(cur.x - prev.x) < 1 && Math.abs(cur.y - prev.y) < 1) {
       return cur;
@@ -282,6 +365,91 @@ export async function getElementCenter(
     prev = cur;
   }
   return prev;
+}
+
+export async function selectOption(wc: WebContents, id: number, valueOrLabel: string): Promise<string> {
+  const script = `(() => {
+    const entry = window.__cpEls && window.__cpEls.get(${id});
+    if (!entry || !entry.el || entry.el.tagName !== 'SELECT') {
+      return { ok: false, error: 'Element is not a <select> dropdown.' };
+    }
+    const sel = entry.el;
+    const q = ${JSON.stringify(valueOrLabel)}.trim().toLowerCase();
+    const opts = Array.from(sel.options || []);
+    const match =
+      opts.find((o) => o.value.toLowerCase() === q || o.text.trim().toLowerCase() === q) ||
+      opts.find((o) => o.text.trim().toLowerCase().includes(q) || o.value.toLowerCase().includes(q));
+    if (!match) {
+      return { ok: false, error: 'Option not found. Available: ' + opts.slice(0, 12).map((o) => o.text.trim() || o.value).join(', ') };
+    }
+    sel.value = match.value;
+    sel.dispatchEvent(new Event('input', { bubbles: true }));
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    return { ok: true, selected: match.text.trim() || match.value };
+  })()`;
+  const res = await evalInPage<{ ok: boolean; selected?: string; error?: string }>(wc, script);
+  if (!res.ok) throw new Error(res.error || 'Failed to select option.');
+  return res.selected || valueOrLabel;
+}
+
+const KEY_MAP: Record<string, { key: string; code: string; vk: number; text?: string }> = {
+  enter: { key: 'Enter', code: 'Enter', vk: 13 },
+  escape: { key: 'Escape', code: 'Escape', vk: 27 },
+  esc: { key: 'Escape', code: 'Escape', vk: 27 },
+  tab: { key: 'Tab', code: 'Tab', vk: 9 },
+  backspace: { key: 'Backspace', code: 'Backspace', vk: 8 },
+  space: { key: ' ', code: 'Space', vk: 32, text: ' ' },
+  arrowup: { key: 'ArrowUp', code: 'ArrowUp', vk: 38 },
+  arrowdown: { key: 'ArrowDown', code: 'ArrowDown', vk: 40 },
+  arrowleft: { key: 'ArrowLeft', code: 'ArrowLeft', vk: 37 },
+  arrowright: { key: 'ArrowRight', code: 'ArrowRight', vk: 39 },
+  pageup: { key: 'PageUp', code: 'PageUp', vk: 33 },
+  pagedown: { key: 'PageDown', code: 'PageDown', vk: 34 },
+  home: { key: 'Home', code: 'Home', vk: 36 },
+  end: { key: 'End', code: 'End', vk: 35 },
+};
+
+export async function pressKey(wc: WebContents, rawKey: string): Promise<string> {
+  ensureDebuggerAttached(wc);
+  const k = rawKey.trim();
+  const mapped = KEY_MAP[k.toLowerCase()];
+  if (mapped) {
+    await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      key: mapped.key,
+      code: mapped.code,
+      windowsVirtualKeyCode: mapped.vk,
+      nativeVirtualKeyCode: mapped.vk,
+      ...(mapped.text ? { text: mapped.text } : {}),
+    });
+    await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: mapped.key,
+      code: mapped.code,
+      windowsVirtualKeyCode: mapped.vk,
+      nativeVirtualKeyCode: mapped.vk,
+    });
+    return mapped.key === ' ' ? 'Space' : mapped.key;
+  }
+  if (k.length === 1) {
+    const upper = k.toUpperCase();
+    const vk = upper.charCodeAt(0);
+    await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      key: k,
+      code: /^[A-Z]$/.test(upper) ? `Key${upper}` : undefined,
+      text: k,
+      windowsVirtualKeyCode: vk,
+    });
+    await wc.debugger.sendCommand('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: k,
+      code: /^[A-Z]$/.test(upper) ? `Key${upper}` : undefined,
+      windowsVirtualKeyCode: vk,
+    });
+    return k;
+  }
+  throw new Error(`Unsupported key "${rawKey}".`);
 }
 
 export async function moveCursorAndClick(
@@ -409,8 +577,33 @@ export async function scrollPage(wc: WebContents, direction: 'up' | 'down'): Pro
 
 export async function waitIfLoading(wc: WebContents, settleMs = 300, timeoutMs = 3500): Promise<void> {
   await sleep(settleMs);
-  if (wc.isDestroyed() || !wc.isLoading()) return;
-  await waitForLoad(wc, timeoutMs);
+  if (wc.isDestroyed()) return;
+  if (wc.isLoading()) {
+    await waitForLoad(wc, timeoutMs);
+  }
+  await waitForDomSettle(wc, 900);
+}
+
+/** Briefly waits for SPAs (React/YouTube/etc.) to finish hydrating interactive elements. */
+export async function waitForDomSettle(wc: WebContents, timeoutMs = 1200): Promise<void> {
+  const probe = `(() => {
+    const count = document.querySelectorAll('a,button,input,select,textarea').length;
+    const len = document.body ? document.body.innerText.length : 0;
+    return count + ':' + len;
+  })()`;
+  const start = Date.now();
+  let last = '';
+  while (Date.now() - start < timeoutMs) {
+    if (wc.isDestroyed()) return;
+    try {
+      const cur = await evalInPage<string>(wc, probe);
+      if (last && cur === last) return;
+      last = cur;
+    } catch {
+      return;
+    }
+    await sleep(180);
+  }
 }
 
 export function waitForLoad(wc: WebContents, timeoutMs = 3500): Promise<void> {

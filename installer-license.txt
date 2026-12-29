@@ -1,23 +1,29 @@
-CursorPilot v1.S.1
-Developer: RIVU
+CursorPilot v1.S.2
+Developer: Subarno Mondal (RIVU)
 GitHub: https://github.com/subarnomondal (Star & follow to support!)
-Copyright (c) 2026 RIVU
+Copyright (c) 2026 Subarno Mondal (RIVU)
 
 ============================================================
 WHAT CURSORPILOT CAN DO
 ============================================================
-- Autonomous Chromium Browsing: Navigates, clicks, types, and scrolls using a visible AI cursor via Chrome DevTools Protocol (no screenshots).
-- Multi-Tab Background Playback: Keep media or dashboards open in one tab while the AI works in another.
-- 6 Cloud AI Providers + Local LLM: Supports OpenRouter, Groq, NVIDIA NIM, Google Gemini, Cerebras, Mistral, and Ollama/LM Studio with automatic key & model fallback.
-- Always-On Error Logger: Captures console errors, JS exceptions, 4xx/5xx network failures, and CSP violations with JSON/Markdown/HTML export.
-- QA & Defensive Security Audits: Checks broken links, images, forms, accessibility, performance, responsive layout, security headers, cookies, auth posture, and exposed paths.
-- Slash Commands & MCP Server: /chat, /error, /test, /security, /open, /tab, /inspect, /mcp, /clear, /help.
+- Autonomous Chromium Browsing: Navigates, clicks, types, selects dropdowns, presses keys, scrolls, and inspects Shadow DOM / same-origin iframes via Chrome DevTools Protocol (no screenshots) with a visible AI cursor.
+- Parallel Multi-Tab & Cross-Tab Tasks: Run independent tasks in 2+ tabs simultaneously, or open another tab, save notes, and apply fetched data back in Tab 1.
+- Bundled Offline Voice Control: Local whisper.cpp speech-to-text (no API key or internet required) plus optional offline speechSynthesis voice replies.
+- 6 Cloud AI Providers + Local LLM: OpenRouter, Groq, NVIDIA NIM, Google Gemini, Cerebras, Mistral, and Ollama/LM Studio with automatic model/key fallback and rate-limit recovery.
+- Always-On Error Logger: Captures console errors, JS exceptions, 4xx/5xx network failures, and CSP violations locally with XSS-safe HTML/Markdown/JSON export.
+- Developer / Tester Mode: QA checks and authorized defensive security audits (hidden by default for regular users; toggle anytime in Settings -> General).
+- Slash Commands & MCP Server: /chat, /error, /test, /security, /bounty, /open, /tab, /inspect, /mcp, /clear, /help.
 
 ============================================================
-DISCLAIMER & TERMS OF USE
+TERMS OF USE, AGE REQUIREMENT & DISCLAIMER
 ============================================================
-1. AUTHORIZED TESTING ONLY: Only use CursorPilot's QA and security audit tools on websites you own or have explicit permission to test. You are solely responsible for your use of this software.
-2. API KEYS & PRIVACY: Your API keys are encrypted locally on your device using OS safeStorage and are never shared with the developer.
-3. NO WARRANTY: This software is provided "AS IS", without warranty of any kind. In no event shall the developer (RIVU) be liable for any damages arising from its use.
+1. AGE REQUIREMENT (18+ ONLY): You must be at least 18 years old (or the age of majority in your country, whichever is higher) to install and use CursorPilot. By installing, you confirm you meet this requirement.
+2. AUTHORIZED USE & TESTING ONLY: Only use CursorPilot's automation, QA, and security audit tools on websites, systems, and accounts you own or have explicit written permission to test. Unauthorized access, abuse, spam, fraud, or bypassing security/CAPTCHA protections is strictly prohibited.
+3. USER RESPONSIBILITY: You are solely responsible for all actions CursorPilot performs on your behalf (including clicks, form submissions, messages, purchases, and compliance with third-party website Terms of Service). Review sensitive-action prompts carefully before approving.
+4. PRIVACY, API KEYS & LOCAL DATA: Your API keys are encrypted locally via OS safeStorage and are never shared with the developer. When using a cloud AI provider, your prompts and visible page text are sent directly to that provider under its own terms and privacy policy. Voice transcription runs 100% locally via bundled offline whisper.cpp and temporary audio files are deleted immediately. Error logs stay locally in %APPDATA%\CursorPilot\logs\.
+5. AI ACCURACY & THIRD-PARTY SERVICES: AI outputs may be inaccurate, incomplete, or outdated. Verify critical information and security findings before acting on them. External AI providers control their own pricing, availability, and rate limits.
+6. OPEN-SOURCE LICENSE: CursorPilot's source code is licensed under the MIT License (see LICENSE in the repository). Third-party components (Electron, Chromium, whisper.cpp) remain subject to their respective licenses.
+7. NO WARRANTY & LIMITATION OF LIABILITY: This software is provided "AS IS", without warranty of any kind. To the maximum extent permitted by law, the developer (Subarno Mondal / RIVU) shall not be liable for any damages, data loss, account restrictions, API charges, or misuse arising from your use of this software.
+8. UPDATES & UNINSTALL: Updating or uninstalling preserves your local settings and encrypted API keys in %APPDATA%\CursorPilot unless you delete that folder manually.
 
-Click "I Agree" to continue installing CursorPilot.
+By checking the agreement box and clicking "Next" / "I Agree", you confirm that you are 18 years or older and accept these Terms of Use.

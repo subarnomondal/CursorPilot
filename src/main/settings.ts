@@ -4,6 +4,14 @@ import * as path from 'path';
 
 export type ProviderId = 'openrouter' | 'groq' | 'nvidia' | 'gemini' | 'cerebras' | 'mistral' | 'local';
 
+export interface UserProfile {
+  name: string;
+  email: string;
+  phone: string;
+  notes: string;
+  shareWithAI: boolean;
+}
+
 export interface AppSettings {
   provider: ProviderId;
   apiKey: string;
@@ -16,6 +24,8 @@ export interface AppSettings {
   developerMode?: boolean;
   voiceAutoRun?: boolean;
   voiceSpeakReplies?: boolean;
+  welcomeDismissed?: boolean;
+  userProfile?: UserProfile;
 }
 
 interface StoredSettings {
@@ -24,12 +34,16 @@ interface StoredSettings {
   encryptedApiKeys?: string[];
   encryptedKeysByProvider?: Partial<Record<ProviderId, string[]>>;
   keyTagsByProvider?: Partial<Record<ProviderId, string[]>>;
+  encryptedUserProfile?: string;
   localEndpoint?: string;
   modelId: string;
   maxSteps: number;
   voiceAutoRun?: boolean;
   voiceSpeakReplies?: boolean;
+  welcomeDismissed?: boolean;
 }
+
+const EMPTY_PROFILE: UserProfile = { name: '', email: '', phone: '', notes: '', shareWithAI: false };
 
 const DEFAULT_LOCAL_ENDPOINT = 'http://localhost:11434/v1/chat/completions';
 
@@ -156,6 +170,24 @@ export function loadSettings(): AppSettings {
       developerMode,
       voiceAutoRun: Boolean(raw.voiceAutoRun),
       voiceSpeakReplies: Boolean(raw.voiceSpeakReplies),
+      welcomeDismissed: Boolean(raw.welcomeDismissed),
+      userProfile: (() => {
+        if (!raw.encryptedUserProfile || !safeStorage.isEncryptionAvailable()) return { ...EMPTY_PROFILE };
+        try {
+          const parsed = JSON.parse(
+            safeStorage.decryptString(Buffer.from(raw.encryptedUserProfile, 'base64'))
+          ) as Partial<UserProfile>;
+          return {
+            name: String(parsed.name || ''),
+            email: String(parsed.email || ''),
+            phone: String(parsed.phone || ''),
+            notes: String(parsed.notes || ''),
+            shareWithAI: Boolean(parsed.shareWithAI),
+          };
+        } catch {
+          return { ...EMPTY_PROFILE };
+        }
+      })(),
     };
   } catch {
     return {
@@ -191,6 +223,18 @@ export function saveSettings(settings: AppSettings): void {
     byProvider[provider] = clean(settings.apiKeys?.length ? settings.apiKeys : [settings.apiKey]);
   }
 
+  let prevWelcome = false;
+  let prevEncryptedProfile: string | undefined;
+  try {
+    if (fs.existsSync(filePath)) {
+      const prev = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as StoredSettings;
+      prevWelcome = Boolean(prev.welcomeDismissed);
+      prevEncryptedProfile = prev.encryptedUserProfile;
+    }
+  } catch {
+    // Ignore read error
+  }
+
   const stored: StoredSettings = {
     provider,
     localEndpoint: settings.localEndpoint?.trim() || DEFAULT_LOCAL_ENDPOINT,
@@ -202,7 +246,27 @@ export function saveSettings(settings: AppSettings): void {
     keyTagsByProvider: settings.keyTagsByProvider,
     voiceAutoRun: Boolean(settings.voiceAutoRun),
     voiceSpeakReplies: Boolean(settings.voiceSpeakReplies),
+    welcomeDismissed: typeof settings.welcomeDismissed === 'boolean' ? settings.welcomeDismissed : prevWelcome,
   };
+
+  if (settings.userProfile) {
+    const cleanProfile: UserProfile = {
+      name: String(settings.userProfile.name || '').trim().slice(0, 80),
+      email: String(settings.userProfile.email || '').trim().slice(0, 120),
+      phone: String(settings.userProfile.phone || '').trim().slice(0, 40),
+      notes: String(settings.userProfile.notes || '').trim().slice(0, 400),
+      shareWithAI: Boolean(settings.userProfile.shareWithAI),
+    };
+    const hasProfileData = Boolean(cleanProfile.name || cleanProfile.email || cleanProfile.phone || cleanProfile.notes);
+    if (hasProfileData) {
+      if (!safeStorage.isEncryptionAvailable()) {
+        throw new Error('OS safeStorage encryption is not available on this system.');
+      }
+      stored.encryptedUserProfile = safeStorage.encryptString(JSON.stringify(cleanProfile)).toString('base64');
+    }
+  } else if (prevEncryptedProfile) {
+    stored.encryptedUserProfile = prevEncryptedProfile;
+  }
 
   const hasAny = ALL_PROVIDERS.some((p) => byProvider[p].length > 0);
   if (hasAny) {
