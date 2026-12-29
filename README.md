@@ -81,6 +81,20 @@ npm run dev
 
 On first launch, open **Settings → API Keys**, pick a provider, and add one or more API keys.
 
+### Windows Installer & SmartScreen Notice
+
+Download **`CursorPilot.Setup.v1.S.1.exe`** from the [latest GitHub Release](https://github.com/subarnomondal/CursorPilot/releases/latest). Because CursorPilot is an unsigned, free open-source build, Windows SmartScreen may show **"Unknown publisher"** — click **More info → Run anyway** to install.
+
+Verify your download (`v1.S.1` / `v1.0.2`, SHA-256):
+
+```text
+6B60F33F2908E6BA4C169E4C7A5CC09C7244686B72D4C82637B0F0C1B06E5CFE
+```
+
+```powershell
+Get-FileHash ".\CursorPilot.Setup.v1.S.1.exe" -Algorithm SHA256
+```
+
 ---
 
 ## Packaging & MCP Server
