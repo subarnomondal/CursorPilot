@@ -10,6 +10,8 @@
     <img src="https://img.shields.io/badge/CDP-No%20Screenshots-18181f?style=flat-square" alt="CDP" />
     <img src="https://img.shields.io/badge/MCP-Ready-22c55e?style=flat-square" alt="MCP" />
   </p>
+
+  <p>Built by <a href="https://subarno-portfolio.vercel.app"><strong>Subarno &quot;Rivu&quot; Mondal</strong></a> (<code>Hiyoku016</code>) &#183; B.Tech CSE (AI/ML), IEM Kolkata &#183; <a href="https://github.com/subarnomondal">GitHub</a></p>
 </div>
 
 ---
@@ -90,3 +92,9 @@ On first launch, open **Settings → API Keys**, pick a provider, and add one or
 ---
 
 > **Safety:** Only test websites you own or have explicit permission to test. CursorPilot prompts for confirmation before sensitive actions (passwords, payments, form submissions, or destructive actions).
+
+---
+
+<p align="center">
+  Built by <a href="https://subarno-portfolio.vercel.app"><strong>Subarno "Rivu" Mondal</strong></a> (<code>Hiyoku016</code>) · <a href="https://github.com/subarnomondal">github.com/subarnomondal</a>
+</p>
