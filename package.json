@@ -1,8 +1,9 @@
 {
   "name": "cursorpilot",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "CursorPilot: Chromium browser with an AI chat sidebar and visible AI cursor",
   "author": "Subarno Mondal (RIVU)",
+  "license": "MIT",
   "main": "dist/main/index.js",
   "scripts": {
     "build": "tsc && node scripts/copy-assets.js",
@@ -34,7 +35,7 @@
     "nsis": {
       "oneClick": false,
       "license": "installer-license.txt",
-      "artifactName": "CursorPilot Setup v1.S.2.${ext}"
+      "artifactName": "CursorPilot Setup v1.S.3.${ext}"
     },
     "win": {
       "target": "nsis",

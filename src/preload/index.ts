@@ -69,7 +69,16 @@ contextBridge.exposeInMainWorld('cursorPilot', {
 
   getLogs: () => ipcRenderer.invoke('logs:get'),
   clearLogs: () => ipcRenderer.invoke('logs:clear'),
-  exportLogs: (format: 'json' | 'markdown' | 'html'): Promise<string> => ipcRenderer.invoke('logs:export', format),
+  exportLogs: (format: 'json' | 'markdown' | 'html' | 'sarif'): Promise<string> => ipcRenderer.invoke('logs:export', format),
+  runSecurityScan: (payload: { tabId?: number; startUrl?: string; maxPages?: number; apiPaths?: string[] }) =>
+    ipcRenderer.invoke('security:run-scan', payload),
+  scanLocalFolder: (tabId?: number) => ipcRenderer.invoke('security:scan-local-folder', tabId),
+  stopSecurityScan: (tabId?: number): Promise<void> => ipcRenderer.invoke('security:stop-scan', tabId),
+  exportSecurityReport: (payload: { tabId?: number; format: 'json' | 'markdown' | 'html' | 'sarif' }): Promise<string> =>
+    ipcRenderer.invoke('security:export-report', payload),
+  onSecurityProgress: (cb: (ev: { tabId: number; text: string; done: number; total: number }) => void) => {
+    ipcRenderer.on('security:progress', (_e, ev: { tabId: number; text: string; done: number; total: number }) => cb(ev));
+  },
   onLogEntry: (cb: (entry: unknown) => void) => {
     ipcRenderer.on('logs:entry', (_e, entry) => cb(entry));
   },

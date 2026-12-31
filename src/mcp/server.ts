@@ -2,6 +2,13 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as readline from 'readline';
+import {
+  analyzeCspAndHeaders,
+  checkCorsReflection,
+  checkExposedPathsSmart,
+  checkTlsCertificate,
+  scanJsForSaasRisks,
+} from '../agent/securityChecks';
 
 interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -27,7 +34,43 @@ function getLogDir(): string {
 const TOOLS = [
   {
     name: 'inspect_security_headers',
-    description: 'Passively inspect HTTP security headers (CSP, HSTS, X-Frame-Options, etc.) and CORS on an authorized URL.',
+    description: 'Passively inspect HTTP security headers (deep CSP, HSTS, COOP/COEP, X-Frame-Options, etc.) on an authorized URL.',
+    inputSchema: {
+      type: 'object',
+      properties: { url: { type: 'string', description: 'Target HTTP/HTTPS URL' } },
+      required: ['url'],
+    },
+  },
+  {
+    name: 'check_csp_deep',
+    description: 'Analyze Content-Security-Policy strength (unsafe-inline, unsafe-eval, wildcards, frame-ancestors) and security headers.',
+    inputSchema: {
+      type: 'object',
+      properties: { url: { type: 'string', description: 'Target HTTP/HTTPS URL' } },
+      required: ['url'],
+    },
+  },
+  {
+    name: 'check_tls_certificate',
+    description: 'Passively inspect TLS protocol version, certificate validity, issuer, and expiry date.',
+    inputSchema: {
+      type: 'object',
+      properties: { url: { type: 'string', description: 'Target HTTPS URL' } },
+      required: ['url'],
+    },
+  },
+  {
+    name: 'check_cors_reflection',
+    description: 'Passively check whether an endpoint reflects arbitrary Origin headers with or without credentials.',
+    inputSchema: {
+      type: 'object',
+      properties: { url: { type: 'string', description: 'Target HTTP/HTTPS URL' } },
+      required: ['url'],
+    },
+  },
+  {
+    name: 'scan_saas_bundle',
+    description: 'Passively scan a SaaS URL for CSP/headers, rate-limit headers on /api/* routes, redacted AI/Stripe/cloud secrets, exposed service_role/weak JWT metadata, Supabase/Firebase RLS reminders, and risky JS sinks.',
     inputSchema: {
       type: 'object',
       properties: { url: { type: 'string', description: 'Target HTTP/HTTPS URL' } },
@@ -36,7 +79,7 @@ const TOOLS = [
   },
   {
     name: 'check_exposed_paths',
-    description: 'Non-destructively check standard/config paths (robots.txt, sitemap.xml, security.txt, .env, .git/HEAD) via HEAD requests.',
+    description: 'SPA-aware, non-destructive check of exposed config files (.env, .git/HEAD, .DS_Store, OpenAPI specs) without logging secret contents.',
     inputSchema: {
       type: 'object',
       properties: { url: { type: 'string', description: 'Base URL (origin)' } },
@@ -54,35 +97,51 @@ const TOOLS = [
 ];
 
 async function callTool(name: string, args: Record<string, unknown>): Promise<string> {
-  if (name === 'inspect_security_headers') {
+  if (name === 'inspect_security_headers' || name === 'check_csp_deep') {
     const url = String(args.url || '');
     const res = await fetch(url, { method: 'GET', signal: AbortSignal.timeout(8000) });
-    const required = [
-      'content-security-policy',
-      'strict-transport-security',
-      'x-frame-options',
-      'x-content-type-options',
-      'referrer-policy',
-      'permissions-policy',
-    ];
-    const missing = required.filter((h) => !res.headers.get(h));
-    const acao = res.headers.get('access-control-allow-origin');
-    return JSON.stringify({ url, status: res.status, missingHeaders: missing, corsAllowOrigin: acao }, null, 2);
+    const analysis = analyzeCspAndHeaders(url, res.headers, false);
+    return JSON.stringify({ url, status: res.status, ...analysis }, null, 2);
+  }
+
+  if (name === 'check_tls_certificate') {
+    const url = String(args.url || '');
+    return JSON.stringify(await checkTlsCertificate(url), null, 2);
+  }
+
+  if (name === 'check_cors_reflection') {
+    const url = String(args.url || '');
+    return JSON.stringify(await checkCorsReflection(url), null, 2);
+  }
+
+  if (name === 'scan_saas_bundle') {
+    const url = String(args.url || '');
+    const res = await fetch(url, { method: 'GET', signal: AbortSignal.timeout(8000) });
+    const html = (await res.text()).slice(0, 250 * 1024);
+    const hdr = analyzeCspAndHeaders(url, res.headers, /type=["']password["']/i.test(html));
+    const findings = [...hdr.findings, ...scanJsForSaasRisks(html, url, { isHtml: true })];
+    const origin = new URL(url).origin;
+    const srcRe = /<script[^>]+src=["']([^"']+)["']/gi;
+    const scripts: string[] = [];
+    let m: RegExpExecArray | null;
+    while ((m = srcRe.exec(html)) !== null && scripts.length < 12) {
+      try {
+        const u = new URL(m[1], url);
+        if (u.origin === origin) scripts.push(u.toString());
+      } catch {}
+    }
+    for (const sUrl of scripts) {
+      try {
+        const sr = await fetch(sUrl, { method: 'GET', signal: AbortSignal.timeout(5000) });
+        if (sr.ok) findings.push(...scanJsForSaasRisks((await sr.text()).slice(0, 1024 * 1024), sUrl));
+      } catch {}
+    }
+    return JSON.stringify({ url, status: res.status, scriptsScanned: scripts.length, findings }, null, 2);
   }
 
   if (name === 'check_exposed_paths') {
-    const origin = new URL(String(args.url || '')).origin;
-    const paths = ['/robots.txt', '/sitemap.xml', '/.well-known/security.txt', '/.env', '/.git/HEAD'];
-    const results: Record<string, number | string> = {};
-    for (const p of paths) {
-      try {
-        const res = await fetch(origin + p, { method: 'HEAD', signal: AbortSignal.timeout(5000) });
-        results[p] = res.status;
-      } catch (err) {
-        results[p] = (err as Error).message;
-      }
-    }
-    return JSON.stringify({ origin, results }, null, 2);
+    const url = String(args.url || '');
+    return JSON.stringify(await checkExposedPathsSmart(url), null, 2);
   }
 
   if (name === 'read_recent_logs') {

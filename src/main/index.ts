@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, nativeImage, session, WebContentsView } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, nativeImage, session, WebContentsView } from 'electron';
 import { execFile } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -6,6 +6,8 @@ import * as path from 'path';
 import { injectCursor, waitIfLoading } from '../agent/cdp';
 import { ErrorLogger } from '../agent/errorLogger';
 import { AgentRunner, chatDirect } from '../agent/loop';
+import { scanLocalProjectFolder, SecurityScanReport } from '../agent/securityChecks';
+import { runFullSecurityScan } from '../agent/securityTools';
 import { AppSettings, loadSettings, saveSettings } from './settings';
 
 interface BrowserTab {
@@ -21,6 +23,8 @@ let activeTabId = 0;
 let nextTabId = 1;
 
 const runnersByTab = new Map<number, AgentRunner>();
+const activeScanByTab = new Map<number, AbortController>();
+const lastScanByTab = new Map<number, SecurityScanReport>();
 const errorLogger = new ErrorLogger((entry) => {
   mainWindow?.webContents.send('logs:entry', entry);
 });
@@ -29,7 +33,18 @@ const pendingConfirmations = new Map<string, { tabId: number; resolve: (allowed:
 const TOP_BAR_HEIGHT = 82; // 48px URL bar + 34px tab strip
 let chatWidth = 420;
 
+function requireDeveloperMode(): void {
+  if (!loadSettings().developerMode) {
+    throw new Error('Developer / Tester Mode is disabled.');
+  }
+}
+
 function stopTabRunner(tabId: number): void {
+  const scanCtrl = activeScanByTab.get(tabId);
+  if (scanCtrl) {
+    scanCtrl.abort();
+    activeScanByTab.delete(tabId);
+  }
   const runner = runnersByTab.get(tabId);
   if (runner) {
     runner.stop();
@@ -56,7 +71,7 @@ function sendTabsUpdate(): void {
       title: t.title || 'New Tab',
       url: t.url,
       active: t.id === activeTabId,
-      running: runnersByTab.has(t.id),
+      running: runnersByTab.has(t.id) || activeScanByTab.has(t.id),
     }))
   );
   const active = getActiveTab();
@@ -150,6 +165,7 @@ function closeTab(id: number): void {
   const idx = tabs.findIndex((t) => t.id === id);
   if (idx === -1) return;
   stopTabRunner(id);
+  lastScanByTab.delete(id);
   const [removed] = tabs.splice(idx, 1);
   if (mainWindow && removed.id === activeTabId) {
     mainWindow.contentView.removeChildView(removed.view);
@@ -166,7 +182,7 @@ function closeTab(id: number): void {
   }
 }
 
-const DISPLAY_VERSION = 'v1.S.2';
+const DISPLAY_VERSION = 'v1.S.3';
 
 function createWindow(): void {
   mainWindow = new BrowserWindow({
@@ -470,7 +486,90 @@ app.whenReady().then(() => {
   ipcMain.handle('logs:clear', () => {
     errorLogger.clearLogs();
   });
-  ipcMain.handle('logs:export', (_e, format: 'json' | 'markdown' | 'html') => errorLogger.exportLogs(format));
+  ipcMain.handle('logs:export', (_e, format: 'json' | 'markdown' | 'html' | 'sarif') => errorLogger.exportLogs(format));
+
+  ipcMain.handle(
+    'security:run-scan',
+    async (_e, payload: { tabId?: number; startUrl?: string; maxPages?: number; apiPaths?: string[] } = {}) => {
+      requireDeveloperMode();
+      const targetTab = (payload.tabId ? tabs.find((t) => t.id === payload.tabId) : undefined) || getActiveTab();
+      if (!targetTab) throw new Error('No active tab to scan.');
+      const tabId = targetTab.id;
+      if (runnersByTab.has(tabId) || activeScanByTab.has(tabId)) {
+        throw new Error('A task or security scan is already running in this tab.');
+      }
+
+      const ctrl = new AbortController();
+      activeScanByTab.set(tabId, ctrl);
+      sendTabsUpdate();
+      try {
+        if (payload.startUrl && /^https?:\/\//i.test(payload.startUrl)) {
+          const cur = targetTab.view.webContents.getURL();
+          if (cur.replace(/\/+$/, '') !== payload.startUrl.replace(/\/+$/, '')) {
+            mainWindow?.webContents.send('security:progress', {
+              tabId,
+              text: `Opening ${payload.startUrl}...`,
+              done: 0,
+              total: 5,
+            });
+            await targetTab.view.webContents.loadURL(payload.startUrl);
+            await waitIfLoading(targetTab.view.webContents, 250, 3500);
+          }
+        }
+        const report = await runFullSecurityScan(targetTab.view.webContents, errorLogger, {
+          maxPages: payload.maxPages ?? 8,
+          apiPaths: payload.apiPaths,
+          signal: ctrl.signal,
+          onProgress: (text, done, total) => {
+            mainWindow?.webContents.send('security:progress', { tabId, text, done, total });
+          },
+        });
+        lastScanByTab.set(tabId, report);
+        return report;
+      } finally {
+        if (activeScanByTab.get(tabId) === ctrl) {
+          activeScanByTab.delete(tabId);
+          sendTabsUpdate();
+        }
+      }
+    }
+  );
+
+  ipcMain.handle('security:stop-scan', (_e, tabId?: number) => {
+    requireDeveloperMode();
+    const id = tabId ?? activeTabId;
+    const ctrl = activeScanByTab.get(id);
+    if (ctrl) {
+      ctrl.abort();
+      activeScanByTab.delete(id);
+      sendTabsUpdate();
+    }
+  });
+
+  ipcMain.handle('security:scan-local-folder', async (_e, tabId?: number) => {
+    requireDeveloperMode();
+    if (!mainWindow) return null;
+    const pick = await dialog.showOpenDialog(mainWindow, {
+      title: 'Select your local SaaS / website project folder (read-only local scan)',
+      properties: ['openDirectory'],
+    });
+    if (pick.canceled || !pick.filePaths[0]) return null;
+    const report = await scanLocalProjectFolder(pick.filePaths[0]);
+    const id = tabId ?? activeTabId;
+    lastScanByTab.set(id, report);
+    return report;
+  });
+
+  ipcMain.handle(
+    'security:export-report',
+    (_e, payload: { tabId?: number; format: 'json' | 'markdown' | 'html' | 'sarif' }) => {
+      requireDeveloperMode();
+      const id = payload.tabId ?? activeTabId;
+      const report = lastScanByTab.get(id);
+      if (!report) throw new Error('No security scan report available for this tab yet.');
+      return errorLogger.exportScanReport(report, payload.format);
+    }
+  );
 
   ipcMain.on('agent:confirm-response', (_e, { id, allowed }: { id: string; allowed: boolean }) => {
     const entry = pendingConfirmations.get(id);

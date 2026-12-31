@@ -1,6 +1,7 @@
 import { app, WebContents } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
+import { COVERAGE_DISCLAIMER, SecurityScanReport } from './securityChecks';
 
 export type LogSeverity = 'error' | 'warning' | 'info';
 
@@ -103,9 +104,30 @@ export class ErrorLogger {
     }
   }
 
-  exportLogs(format: 'json' | 'markdown' | 'html'): string {
+  exportLogs(format: 'json' | 'markdown' | 'html' | 'sarif'): string {
     if (format === 'json') {
       return JSON.stringify(this.logs, null, 2);
+    }
+    if (format === 'sarif') {
+      return JSON.stringify(
+        {
+          $schema: 'https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json',
+          version: '2.1.0',
+          runs: [
+            {
+              tool: { driver: { name: 'CursorPilot', informationUri: 'https://github.com/subarnomondal/CursorPilot', rules: [] } },
+              results: this.logs.map((l) => ({
+                ruleId: l.type,
+                level: l.severity === 'error' ? 'error' : l.severity === 'warning' ? 'warning' : 'note',
+                message: { text: l.details ? `${l.message}\n${l.details}` : l.message },
+                locations: [{ physicalLocation: { artifactLocation: { uri: l.siteUrl } } }],
+              })),
+            },
+          ],
+        },
+        null,
+        2
+      );
     }
     if (format === 'markdown') {
       const lines = ['# CursorPilot Error & Test Report', `Generated: ${new Date().toISOString()}`, ''];
@@ -129,6 +151,91 @@ export class ErrorLogger {
       )
       .join('\n');
     return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>CursorPilot Report</title><style>body{font-family:system-ui;padding:20px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:6px 10px;text-align:left;font-size:13px}</style></head><body><h1>CursorPilot Report</h1><table><thead><tr><th>Time</th><th>Severity</th><th>Type</th><th>Site</th><th>Message</th></tr></thead><tbody>${rows}</tbody></table></body></html>`;
+  }
+
+  exportScanReport(report: SecurityScanReport, format: 'json' | 'markdown' | 'html' | 'sarif'): string {
+    if (format === 'json') return JSON.stringify(report, null, 2);
+    if (format === 'sarif') {
+      const rulesMap = new Map<string, { id: string; shortDescription: { text: string }; help: { text: string } }>();
+      for (const f of report.findings) {
+        if (!rulesMap.has(f.id)) {
+          rulesMap.set(f.id, {
+            id: f.id,
+            shortDescription: { text: f.title },
+            help: { text: `${f.whyItMatters}\n\nFix:\n${f.remediation}` },
+          });
+        }
+      }
+      return JSON.stringify(
+        {
+          $schema: 'https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json',
+          version: '2.1.0',
+          runs: [
+            {
+              tool: {
+                driver: {
+                  name: 'CursorPilot Security Audit',
+                  informationUri: 'https://github.com/subarnomondal/CursorPilot',
+                  rules: Array.from(rulesMap.values()),
+                },
+              },
+              results: report.findings.map((f) => ({
+                ruleId: f.id,
+                level: f.severity === 'critical' || f.severity === 'high' ? 'error' : f.severity === 'medium' || f.severity === 'low' ? 'warning' : 'note',
+                message: { text: `${f.title} — ${f.whyItMatters} (Evidence: ${f.evidence})` },
+                locations: [{ physicalLocation: { artifactLocation: { uri: f.target } } }],
+              })),
+            },
+          ],
+        },
+        null,
+        2
+      );
+    }
+    if (format === 'markdown') {
+      const lines = [
+        `# CursorPilot Security Audit — Grade ${report.grade} (${report.score}/100)`,
+        `- **Target:** ${report.url}`,
+        `- **Scanned:** ${report.scannedAt}`,
+        `- **Pages Scanned (${report.pagesScanned.length}):** ${report.pagesScanned.join(', ')}`,
+        '',
+        '## Findings',
+        ...(report.findings.length
+          ? report.findings.flatMap((f) => [
+              `### [${f.severity.toUpperCase()}] ${f.title} (\`${f.id}\`)`,
+              `- **Category:** ${f.category}${f.owasp ? ` | **OWASP:** ${f.owasp}` : ''}`,
+              `- **Target:** ${f.target}`,
+              `- **Why it matters:** ${f.whyItMatters}`,
+              `- **Evidence:** ${f.evidence}`,
+              `- **How to fix:**\n\`\`\`text\n${f.remediation}\n\`\`\``,
+              '',
+            ])
+          : ['No issues detected in passive checks.']),
+        report.passedChecks.length ? `## Passed Checks\n${report.passedChecks.map((p) => `- ${p}`).join('\n')}` : '',
+        '',
+        `> ${COVERAGE_DISCLAIMER}`,
+      ];
+      return lines.join('\n');
+    }
+    const esc = (s: string) =>
+      String(s || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    const cards = report.findings
+      .map(
+        (f) => `<section style="border:1px solid #333;border-radius:8px;padding:12px;margin:10px 0">
+          <h3 style="margin:0 0 6px">[${esc(f.severity.toUpperCase())}] ${esc(f.title)}</h3>
+          <p style="margin:4px 0"><strong>Target:</strong> ${esc(f.target)} | <strong>OWASP:</strong> ${esc(f.owasp || 'General')}</p>
+          <p style="margin:4px 0"><strong>Why it matters:</strong> ${esc(f.whyItMatters)}</p>
+          <p style="margin:4px 0"><strong>Evidence:</strong> <code>${esc(f.evidence)}</code></p>
+          <pre style="background:#111;color:#eee;padding:8px;border-radius:6px;white-space:pre-wrap">${esc(f.remediation)}</pre>
+        </section>`
+      )
+      .join('\n');
+    return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>CursorPilot Security Report — Grade ${esc(report.grade)}</title><style>body{font-family:system-ui;max-width:900px;margin:24px auto;padding:0 16px;background:#0a0a0a;color:#f5f5f5}code{color:#7dd3fc}</style></head><body><h1>Security Audit: Grade ${esc(report.grade)} (${report.score}/100)</h1><p><strong>Target:</strong> ${esc(report.url)} | <strong>Pages:</strong> ${report.pagesScanned.length} | <strong>Scanned:</strong> ${esc(report.scannedAt)}</p>${cards || '<p>No issues detected.</p>'}<hr><p style="color:#a1a1aa;font-size:13px">${esc(COVERAGE_DISCLAIMER)}</p></body></html>`;
   }
 
   attach(wc: WebContents): void {

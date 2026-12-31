@@ -18,12 +18,12 @@ if not exist "node_modules" (
   if errorlevel 1 goto :error
 )
 
-echo Building and packaging CursorPilot v1.S.2 installer...
+echo Building and packaging CursorPilot v1.S.3 installer...
 call npm run package
 if errorlevel 1 goto :error
 
 echo.
-echo Done! Created "dist\CursorPilot Setup v1.S.2.exe".
+echo Done! Created "dist\CursorPilot Setup v1.S.3.exe".
 if exist "dist" start "" "dist"
 pause
 exit /b 0

@@ -25,10 +25,13 @@ import {
 import {
   checkAuthPosture,
   checkCookies,
+  checkCors,
   checkDomSecurity,
   checkExposedPaths,
+  checkSaasPosture,
   checkSecurityHeaders,
   checkTechStack,
+  checkTls,
   inspectDevTools,
 } from './securityTools';
 
@@ -54,6 +57,10 @@ export type AgentAction =
   | { action: 'check_accessibility' }
   | { action: 'check_responsive'; widths?: number[] }
   | { action: 'check_security_headers' }
+  | { action: 'check_tls' }
+  | { action: 'check_cors' }
+  | { action: 'check_supply_chain' }
+  | { action: 'check_saas_posture' }
   | { action: 'check_cookies' }
   | { action: 'check_auth' }
   | { action: 'inspect_devtools' }
@@ -102,10 +109,14 @@ Audit actions (also valid JSON):
 
 const SECURITY_TOOLS_PROMPT = `
 Security actions (also valid JSON):
-{"action":"check_security_headers"} | {"action":"check_cookies"} | {"action":"check_auth"} | {"action":"inspect_devtools"} | {"action":"check_dom_security"} | {"action":"check_exposed_paths"} | {"action":"check_tech_stack"}`;
+{"action":"check_security_headers"} | {"action":"check_tls"} | {"action":"check_cors"} | {"action":"check_supply_chain"} | {"action":"check_saas_posture"} | {"action":"check_cookies"} | {"action":"check_auth"} | {"action":"inspect_devtools"} | {"action":"check_dom_security"} | {"action":"check_exposed_paths"} | {"action":"check_tech_stack"}`;
 
 const SECURITY_ACTIONS = new Set([
   'check_security_headers',
+  'check_tls',
+  'check_cors',
+  'check_supply_chain',
+  'check_saas_posture',
   'check_cookies',
   'check_auth',
   'inspect_devtools',
@@ -221,6 +232,10 @@ export function parseAndValidateAction(raw: string): AgentAction {
     case 'check_performance':
     case 'check_accessibility':
     case 'check_security_headers':
+    case 'check_tls':
+    case 'check_cors':
+    case 'check_supply_chain':
+    case 'check_saas_posture':
     case 'check_cookies':
     case 'check_auth':
     case 'inspect_devtools':
@@ -393,13 +408,13 @@ async function callLLM(
                 if (prov === settings.provider && candidateProviders.length === 1) throw lastError;
                 break;
               }
-              if (res.status === 429 || res.status === 404 || res.status === 400) {
+              if (res.status === 429 || res.status === 413 || res.status === 404 || res.status === 400) {
                 lastError = new Error(`${prov} error (${res.status}) on ${model}`);
                 if (res.status === 429) {
                   sawRateLimit = true;
                   const ra = Number(res.headers.get('retry-after'));
                   if (Number.isFinite(ra) && ra > 0) retryWaitSec = Math.max(retryWaitSec, ra);
-                } else {
+                } else if (res.status !== 413) {
                   DEAD_MODELS.add(`${prov}:${model}`);
                 }
                 if (mIdx < models.length - 1) {
@@ -480,11 +495,14 @@ export async function chatDirect(
   recentLogs: Array<{ severity: string; type: string; siteUrl: string; message: string; details?: string }> = []
 ): Promise<string> {
   const controller = new AbortController();
-  const logContext = recentLogs.length
+  const safePrompt = prompt.slice(0, 6000);
+  const skipLogs = /\b(?:passive security findings|Bug Bounty Report)\b/i.test(safePrompt);
+  const logContext = !skipLogs && recentLogs.length
     ? `\n\nRecent Browser Error/Network Logs:\n${recentLogs
-        .slice(-15)
-        .map((l) => `- [${l.severity.toUpperCase()}] ${l.type} (${l.siteUrl}): ${l.message}${l.details ? ` | ${l.details.slice(0, 120)}` : ''}`)
-        .join('\n')}`
+        .slice(-8)
+        .map((l) => `- [${l.severity.toUpperCase()}] ${l.type} (${l.siteUrl}): ${l.message.slice(0, 120)}${l.details ? ` | ${l.details.slice(0, 80)}` : ''}`)
+        .join('\n')
+        .slice(0, 1500)}`
     : '';
 
   return callLLM(
@@ -495,7 +513,7 @@ export async function chatDirect(
         content:
           'You are CursorPilot (built by Subarno Mondal / RIVU), an autonomous AI Chromium browser with a visible cursor, parallel multi-tab tasks, cross-tab save_note, offline whisper.cpp voice control (no API key needed), QA error logging, optional Developer/Tester security audits, and a stdio MCP server. Answer clearly and concisely. Use the provided browser error logs when relevant.',
       },
-      { role: 'user', content: prompt + logContext },
+      { role: 'user', content: safePrompt + logContext },
     ],
     controller.signal
   );
@@ -739,6 +757,30 @@ export class AgentRunner {
           callbacks.onStep(`Step ${step}: Checking security headers & CORS...`);
           const res = await checkSecurityHeaders(wc, errorLogger);
           history.push(`check_security_headers -> ${res.slice(0, 3000)}`);
+          continue;
+        }
+        if (action.action === 'check_tls' && errorLogger) {
+          callbacks.onStep(`Step ${step}: Checking TLS certificate & protocol...`);
+          const res = await checkTls(wc, errorLogger);
+          history.push(`check_tls -> ${res.slice(0, 3000)}`);
+          continue;
+        }
+        if (action.action === 'check_cors' && errorLogger) {
+          callbacks.onStep(`Step ${step}: Checking CORS origin reflection...`);
+          const res = await checkCors(wc, errorLogger);
+          history.push(`check_cors -> ${res.slice(0, 3000)}`);
+          continue;
+        }
+        if (action.action === 'check_supply_chain' && errorLogger) {
+          callbacks.onStep(`Step ${step}: Checking SRI, source maps, secret hygiene, and library versions...`);
+          const res = await checkDomSecurity(wc, errorLogger);
+          history.push(`check_supply_chain -> ${res.slice(0, 3000)}`);
+          continue;
+        }
+        if (action.action === 'check_saas_posture' && errorLogger) {
+          callbacks.onStep(`Step ${step}: Checking SaaS secrets, JWT metadata, and exposed strings...`);
+          const res = await checkSaasPosture(wc, errorLogger);
+          history.push(`check_saas_posture -> ${res.slice(0, 3000)}`);
           continue;
         }
         if (action.action === 'check_cookies' && errorLogger) {

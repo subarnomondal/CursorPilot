@@ -106,6 +106,7 @@
               <div class="action-group">
                 <button type="button" id="btn-test-site" class="btn-pill" title="Crawl and test this website">Test Site</button>
                 <button type="button" id="btn-extreme-test" class="btn-pill hidden" title="Run full QA + defensive security audit">Security Audit</button>
+                <button type="button" id="btn-scan-folder" class="btn-pill hidden" title="Scan a local project folder for secrets &amp; misconfigs before deploying">Scan Folder</button>
               </div>
               <div class="action-group">
                 <button type="button" id="btn-stop" class="btn-danger btn-sm" disabled>Stop</button>
@@ -138,6 +139,7 @@
           <button id="btn-logs-json" class="btn-surface btn-xs" type="button">JSON</button>
           <button id="btn-logs-md" class="btn-surface btn-xs" type="button">MD</button>
           <button id="btn-logs-html" class="btn-surface btn-xs" type="button">HTML</button>
+          <button id="btn-logs-sarif" class="btn-surface btn-xs hidden" type="button">SARIF</button>
         </div>
         <div class="safety-notice" style="padding: 6px 10px; border-bottom: 1px solid #262626;">Website notices logged here come from the visited site, not CursorPilot.</div>
         <div id="errors-list" class="errors-list"></div>
@@ -276,7 +278,7 @@
   <!-- Welcome Popup Modal -->
   <div id="welcome-modal" class="modal hidden">
     <div class="modal-card">
-      <h2 id="welcome-title">Welcome to CursorPilot v1.S.2!</h2>
+      <h2 id="welcome-title">Welcome to CursorPilot v1.S.3!</h2>
       <p style="font-size: 13px; line-height: 1.45; color: #e5e1e4;">
         I'm your AI browser assistant. Tell me what to do in plain English — or click the mic icon to speak offline (no voice key needed).
       </p>

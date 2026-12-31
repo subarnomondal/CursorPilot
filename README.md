@@ -4,7 +4,7 @@
   <p><strong>Autonomous AI Chromium Browser, QA &amp; Defensive Security Workbench</strong></p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.S.2-0ea5e9?style=flat-square" alt="Version v1.S.2" />
+    <img src="https://img.shields.io/badge/Version-v1.S.3-0ea5e9?style=flat-square" alt="Version v1.S.3" />
     <img src="https://img.shields.io/badge/Electron-35-0ea5e9?style=flat-square&logo=electron&logoColor=white" alt="Electron" />
     <img src="https://img.shields.io/badge/TypeScript-5.7-3178c6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" />
     <img src="https://img.shields.io/badge/CDP-No%20Screenshots-18181f?style=flat-square" alt="CDP" />
@@ -62,7 +62,9 @@ Type `/` in the chat box to open the command palette (`Tab` or click to autocomp
 | `/chat <question>` | Chat directly with your active AI model (no browser automation) |
 | `/error [question]` | Analyze recent browser & network error logs and suggest fixes |
 | `/test [notes]` | Crawl same-domain pages and run QA checks (`links`, `images`, `a11y`, `perf`, `responsive`) |
-| `/security [notes]` | *(Dev / Tester Mode)* Run 7-stage Automated Vulnerability Assessment (`check_tech_stack`, `headers`, `cookies`, `auth`, `DOM`, `exposed paths`, CVSS & remediation) |
+| `/security [notes]` | *(Dev / Tester Mode)* One-click passive Security Audit (CSP, HSTS, COOP/COEP, TLS, CORS, cookies, auth, DOM/SRI, secret & DB URI redaction, JWT metadata, SPA-aware exposed paths, outdated JS, `0–100` score & `A–F` grade, Markdown/HTML/SARIF v2.1.0 export) |
+| `/saas [/api/path...]` | *(Dev / Tester Mode)* Passive SaaS & exposed-string scan (AI/Stripe/cloud keys, `NEXT_PUBLIC_`/`VITE_` leaks, high-entropy unknown secrets, stack traces, Supabase/Firebase reminders) plus optional cookie-less `GET` check on your `/api/*` routes |
+| `/scan-local` | *(Dev / Tester Mode)* Read-only local pre-launch scan of a project folder (`.gitignore`, Git-tracked `.env` & last-30-commit secret history, SQLi/Stripe-webhook/auth-route/`exec`/path-traversal SAST, hardcoded keys, `npm audit --omit=dev` — zero uploads) |
 | `/bounty [notes]` | *(Dev / Tester Mode)* Run non-destructive authorized Bug Bounty report workflow |
 | `/open <url>` | Navigate the active tab to `<url>` (supports `localhost`) |
 | `/tab [url]` | Open a new browser tab |
@@ -129,13 +131,17 @@ It does not solve CAPTCHAs, read cross-origin `iframe`s, or click visual-only `<
 
 ## Packaging & MCP Server
 
-- **Windows One-Click Installer:** Double-click `deploy.bat` (cleans old builds, embeds `assets/icon.ico`, outputs `dist\CursorPilot Setup v1.S.2.exe`).
+- **Windows One-Click Installer:** Double-click `deploy.bat` (cleans old builds, embeds `assets/icon.ico`, outputs `dist\CursorPilot Setup v1.S.3.exe`).
 - **CLI Build:** `npm run package`
-- **Stdio MCP Server:** `npm run mcp` (exposes `inspect_security_headers`, `check_exposed_paths`, `read_recent_logs`).
+- **Stdio MCP Server:** `npm run mcp` (exposes `inspect_security_headers`, `check_csp_deep`, `check_tls_certificate`, `check_cors_reflection`, `scan_saas_bundle`, `check_exposed_paths`, `read_recent_logs`).
 
 ---
 
 > **Safety:** Only test websites you own or have explicit permission to test. CursorPilot prompts for confirmation before sensitive actions (passwords, payments, form submissions, or destructive actions).
+
+## License
+
+CursorPilot is licensed under the **[MIT License](LICENSE)**.
 
 ---
 

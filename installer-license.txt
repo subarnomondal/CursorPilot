@@ -1,4 +1,4 @@
-CursorPilot v1.S.2
+CursorPilot v1.S.3
 Developer: Subarno Mondal (RIVU)
 GitHub: https://github.com/subarnomondal (Star & follow to support!)
 Copyright (c) 2026 Subarno Mondal (RIVU)
